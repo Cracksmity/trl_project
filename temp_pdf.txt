@@ -1,0 +1,174 @@
+UNIVERSIDAD DE GUADALAJARA  
+CENTRO UNIVERSITARIO DE CIENCIAS EXACTAS E INGENIERÍAS  
+DIVISIÓN DE TECNOLOGÍAS PARA LA INTEGRACIÓN CIBER -HUMANA  
+ 
+INGENIERÍA DE SOFTWARE  
+INGENIERÍA INFORMÁTICA  
+CLAVE: CB224   NRC: 209846 SECCIÓN D03 2026 
+A 
+P3 – Especificación de Requerimientos UC -5 
+BETANCOURT GUZMÁN VICTOR RAFAEL  
+224004279  
+victor.betancourt0427@alumnos.udg.mx  
+24 de abril de 2026  
+Profesor:  
+SERGIO MANUEL BOLAÑOS GUTIERREZ  
+ 
+
+Software Requirements Specification  
+IEEE 830  
+IEEE  Std. 830-1998  
+April 24, 2026  
+System: Trading Research Lab (TRL)  
+Use Case: Compare Experiments
+ 2  
+ 
+Contenido  
+1. Introduction  ................................ ................................ ................................  3 
+1.1.  Purpose  ................................ ................................ ................................ .... 3 
+1.2.  Scope  ................................ ................................ ................................ ..........  3 
+1.3.  Definitions, Acronyms, and Abbreviations  ................................ .................  3 
+1.4.  References  ................................ ................................ ...............................  3 
+1.5.  Document Overview  ................................ ................................ ............  3 
+2. Overall Description  ................................ ................................ .................  4 
+2.1.  Product Perspective  ................................ ................................ .............  4 
+2.2.  Product Functions  ................................ ................................ .................  4 
+2.3.  User Characteristics  ................................ ................................ ...............  4 
+2.4.  Constraints  ................................ ................................ ................................ .. 4 
+2.5.  Assumptions and Dependencies  ................................ ................................ . 4 
+2.6.  Future Requirements  ................................ ................................ ...........  4 
+3. Specific Requirements  ................................ ................................ ................  5 
+3.1.  External Interfaces  ................................ ................................ ......................  5 
+3.2.  Functions  ................................ ................................ ................................ .. 5 
+3.3.  Performance Requirements  ................................ ................................ ........  6 
+3.4.  Desing Constraints  ................................ ................................ ................  6 
+3.5.  System Attributes  ................................ ................................ ..................  6 
+3.6.  Other Requirements  ................................ ................................ .............  6 
+4. Appendices  ................................ ................................ ................................ . 6 
+ 
+ 3  
+1. Introd uction  
+1.1. Purpose  
+The purpose of this document is to define the software requirements for the 
+"Compare Experiments" use case within the Reports and Comparison Module 
+(Modulo de Reportes y Comparación) of the Trading Research Lab (TRL). This 
+document provides the engineering  team with the specifications required to build 
+the comparative analysis tools.  
+1.2.  Scope  
+This document covers the functionality required to evaluate multiple trading 
+strategy executions side -by-side. It encompasses the mandatory processes of 
+selecting the specific runs to compare, calculating the performance deltas 
+(differences) between them, and generating comparative visual graphs. It also 
+includes the optional extension of exporting these comparisons into a tabular 
+format.  
+1.3. Definitions, Acronyms, and Abbreviations  
+• TRL:  Trading Research Lab.  
+• Deltas:  The mathematical difference or percentage change between 
+two corresponding metrics (e.g., the difference in Sharpe Ratios 
+between Strategy A and Strategy B).  
+• Execution:  A single, completed run of a backtest or optimization 
+process.  
+• Investigador (Researcher):  The primary actor who selects the 
+experiments and analyzes the comparative outputs.  
+1.4. References  
+• UML Use Case Diagram: TRL_UseCase_ 5.png  (Visualize Results Feature).  
+• IEEE Std 830 -1998 Recommended Practice for Software Requirements 
+Specifications.  
+1.5. Document Overview  
+This document outlines the general system context (Section 2) and the specific 
+functional, non -functional, and interface requirements (Section 3) necessary to 
+implement the experiment comparison feature.  
+ 
+ 
+ 4  
+2. Overall Description  
+2.1. Product Perspective  
+The "Compare Experiments" feature is a high -level analytical component of the 
+TRL system. It sits downstream from all execution engines (Backtesting and 
+Metaheuristics). Instead of processing raw market data, it aggregates and 
+processes the metadata and fi nal metrics generated by previous system runs.  
+2.2. Product Functions  
+A summary of the primary functions derived from the use case diagram:  
+▪ Initiate a comparison between two or more experiments.  
+▪ Select the specific executions from the system's history.  
+▪ Calculate the deltas between the executions' key metrics.  
+▪ Generate visual graphs comparing performance.  
+▪ (Optional) Export a comparative data table.  
+2.3. User Characteristics  
+The primary user is the Researcher, who possesses a strong academic 
+background in Computer Science and Software Engineering. They are proficient in 
+querying complex datasets using SQL and developing analytical scripts in Python, 
+allowing them to comprehend  advanced statistical comparisons, variance analysis, 
+and multi -dimensional performance metrics without needing simplified 
+explanations.  
+2.4. Constraints  
+• Screen Real Estate:  Comparing more than 3 -5 intricate equity curves or 
+metric tables simultaneously can clutter a standard monitor, 
+constraining the UI design.  
+2.5. Assumptions and Dependencies  
+• It is assumed that all previous executions have been saved using a 
+standardized database schema so that metrics from different dates or 
+strategy types can be compared accurately.  
+2.6. Future Requirements  
+Future iterations may require automated A/B testing statistical significance 
+checks (like p -value calculations) to mathematically prove if one experiment is 
+ 5  
+definitively better than another, rather than relying solely on visual observation.  
+3. Specific Requirements  
+This section details the functional requirements organized by the specific 
+actions (functions) the system must perform.  
+3.1. External Interfaces  
+• User Interface:  A dashboard interface allowing for multi -selection of 
+records (e.g., checkboxes in a data grid) and displaying side -by-side 
+charts.  
+• Database Interface: Read -only access to the historical execution logs 
+and metrics database.  
+3.2. Functions  
+3.2.1. Primary Feature: Compare Experiments (FR -5.0) 
+• Description:  The system shall provide an interface for the Researcher 
+to compare the results of multiple strategy executions.  
+• Preconditions:  At least two completed executions must exist in the 
+database.  
+• Postconditions:  A comparative view is rendered on the screen.  
+3.2.2. Sub-Feature: Select Executions (FR -5.1) 
+• Description:  As a mandatory step, the system shall allow the 
+Researcher to query, filter, and select the specific historical runs they 
+wish to compare.  
+• Inputs : Execution IDs, date ranges, or strategy names.  
+3.2.3. Sub-Feature: Calculate Deltas (FR -5.2) 
+• Description:  As a mandatory step, the system shall automatically 
+calculate the relative and absolute differences between the selected 
+experiments.  
+• Processing:  For every standard metric (e.g., Net Profit, Max 
+Drawdown), the system will calculate the variance (e.g., Execution A 
+yielded +5% more profit but suffered a -2% worse drawdown than 
+Execution B).  
+3.2.4. Sub-Feature: Generate Graph (FR -5.3) 
+• Description:  As a mandatory step, the system shall overlay the visual 
+ 6  
+data of the selected experiments onto a single charting interface.  
+• Outputs : An overlaid equity curve chart (showing multiple lines on the 
+same axes) and comparative bar charts for discrete metrics (e.g., win 
+rate).  
+3.2.5. Extension: Export Comparative Table (FR -5.4) 
+• Description:  The system shall  provide an optional function to export the 
+calculated deltas and side -by-side metrics into a structured file.  
+• Trigger:  The Researcher clicks an "Export Comparison" button.  
+• Processing:  A CSV or Excel (.xlsx) file containing the aligned metrics for 
+external reporting or further analysis.  
+3.3. Performance Requirements  
+The system shall fetch and align the data for up to 10 selected experiments in 
+under 5 seconds to maintain dashboard responsiveness.  
+3.4. Desing Constraints  
+• The visual charting module must support distinct, color -coded 
+indicators and dynamic legends to prevent user confusion when 
+viewing multiple overlaid datasets.  
+3.5. System Attributes  
+Consistency:  The system must ensure that it only allows comparison between 
+metrics that are logically comparable (e.g., preventing the direct delta calculation 
+of an absolute currency value against a percentage value).  
+3.6. Other Requirements  
+None identified for this specific use case.  
+4. Appendices  
+No appendices for this use case.  
+ 

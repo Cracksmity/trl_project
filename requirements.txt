@@ -1,0 +1,10 @@
+# Backend (API + core)
+fastapi>=0.100.0
+python-multipart>=0.0.6
+uvicorn[standard]>=0.22.0
+pydantic>=2.0.0
+pandas>=2.0.0
+numpy>=1.24.0
+sqlalchemy>=2.0.0
+requests>=2.28.0
+pyarrow>=14.0.0

@@ -64,10 +64,58 @@ h1 {
 }
 
 /* Layout */
+.app-layout {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Full-width top bar: deep charcoal, sharp brand lockup */
+.site-header {
+  flex-shrink: 0;
+  background: #121212;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 0 clamp(16px, 4vw, 40px);
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+}
+
+.site-header__brand {
+  display: flex;
+  align-items: center;
+  gap: clamp(12px, 2vw, 20px);
+  min-height: 56px;
+}
+
+.site-header__logo {
+  height: 40px;
+  width: auto;
+  max-width: min(200px, 42vw);
+  display: block;
+  object-fit: contain;
+  object-position: left center;
+  flex-shrink: 0;
+  image-rendering: -webkit-optimize-contrast;
+}
+
+.site-header__wordmark {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  font-weight: 600;
+  font-size: clamp(0.8125rem, 1.1vw + 0.55rem, 1.0625rem);
+  letter-spacing: 0.14em;
+  color: #ffffff;
+  line-height: 1.05;
+  text-transform: uppercase;
+  white-space: nowrap;
+  -webkit-font-smoothing: antialiased;
+}
+
 .app-container {
   display: grid;
   grid-template-columns: 320px 1fr;
-  min-height: 100vh;
+  flex: 1;
+  min-height: 0;
 }
 
 .sidebar {
@@ -84,7 +132,7 @@ h1 {
   display: flex;
   flex-direction: column;
   gap: 32px;
-  height: 100vh;
+  min-height: 0;
   overflow-y: auto;
 }
 

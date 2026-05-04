@@ -1,11 +1,34 @@
-import random
-import itertools
 import copy
-import pandas as pd
-from typing import Dict, Any, Tuple, List
+import itertools
+import math
+import os
+import random
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Tuple
+
+import pandas as pd
 from core.engine import BacktestEngine
 from core.report_generator import ReportGenerator
+
+
+def _pool_workers() -> int:
+    """Bounded thread pool size (UC3 §3.3); CPU-bound work still GIL-limited in CPython."""
+    return min(32, (os.cpu_count() or 1) + 4)
+
+
+def _score_from_metrics(metrics: Dict[str, Any], objective_key: str) -> float:
+    """Higher is better for all objectives we expose (including Max Drawdown stored as negative %)."""
+    v = metrics.get(objective_key)
+    if v is None:
+        return -float("inf")
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return -float("inf")
+    if not math.isfinite(fv):
+        return -float("inf")
+    return fv
+
 
 class BaseOptimizer:
     """
@@ -50,8 +73,8 @@ class BaseOptimizer:
             
             rg = ReportGenerator(local_engine.equity_curve, initial_capital=local_engine.initial_capital, trade_log=local_engine.trade_log)
             metrics = rg.calculate_metrics()
-            
-            score = metrics.get(self.objective_metric, -float('inf'))
+
+            score = _score_from_metrics(metrics, self.objective_metric)
             return params, score
         except Exception as e:
             return params, -float('inf')
@@ -71,7 +94,7 @@ class RandomSearchOptimizer(BaseOptimizer):
         # Determine combinations to run
         tasks = [self._sample_parameters() for _ in range(self.iterations)]
         
-        with ThreadPoolExecutor() as executor:
+        with ThreadPoolExecutor(max_workers=_pool_workers()) as executor:
             # We map futures manually to maintain order and early stopping logic
             # Actually, to use early stopping, we should submit sequentially in batches or just submit all and cancel.
             # For simplicity, we submit all but break loop if early stopping is hit.
@@ -110,7 +133,7 @@ class GridSearchOptimizer(BaseOptimizer):
 
         no_improvement_count = 0
         
-        with ThreadPoolExecutor() as executor:
+        with ThreadPoolExecutor(max_workers=_pool_workers()) as executor:
             futures = [executor.submit(self._evaluate_fitness, train_data, p) for p in combinations]
             
             for future in as_completed(futures):
@@ -161,7 +184,7 @@ class GeneticAlgorithmOptimizer(BaseOptimizer):
         # Initialize population
         population = [self._sample_parameters() for _ in range(self.population_size)]
         
-        with ThreadPoolExecutor() as executor:
+        with ThreadPoolExecutor(max_workers=_pool_workers()) as executor:
             for generation in range(self.iterations):
                 # Evaluate fitness concurrently
                 futures = {executor.submit(self._evaluate_fitness, train_data, p): p for p in population}

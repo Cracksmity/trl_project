@@ -44,6 +44,7 @@ def run_end_to_end_test():
     pipeline = IngestionPipeline()
     ingest_result = pipeline.run_pipeline(source_type="LOCAL_CSV", source_uri=csv_path, ticker="TEST_ASSET")
     print(f"Ingestion successful! Loaded {ingest_result['cleaned_rows']} rows. Cache generated: {ingest_result['cache_generated']}")
+    print(f"Sanitization: {ingest_result.get('sanitization', {})}")
 
     # Setup DB
     os.makedirs("data/db", exist_ok=True)

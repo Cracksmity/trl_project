@@ -1,19 +1,33 @@
+import html
 import os
 import re
 import csv
 import json
 import logging
 import datetime
+import math
 from pathlib import Path
-from io import StringIO
-from typing import List, Tuple
+from io import BytesIO, StringIO
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse, Response
 from pydantic import BaseModel
 import pandas as pd
 import numpy as np
+from sqlalchemy import func
+
+
+def _json_finite_number(obj):
+    """Convert to JSON-safe float: NaN/Inf become None (JSON null)."""
+    try:
+        x = float(obj)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x):
+        return None
+    return x
 
 
 def _sanitize_for_json(obj):
@@ -24,16 +38,19 @@ def _sanitize_for_json(obj):
         return [_sanitize_for_json(item) for item in obj]
     elif isinstance(obj, (np.integer,)):
         return int(obj)
-    elif isinstance(obj, (np.floating,)):
-        return float(obj)
+    elif isinstance(obj, (float, np.floating)):
+        return _json_finite_number(obj)
     elif isinstance(obj, np.ndarray):
-        return obj.tolist()
+        return _sanitize_for_json(obj.tolist())
     elif isinstance(obj, (pd.Timestamp, np.datetime64)):
         return str(obj)
     elif isinstance(obj, np.bool_):
         return bool(obj)
-    elif pd.isna(obj) if isinstance(obj, float) else False:
-        return None
+    try:
+        if pd.isna(obj):
+            return None
+    except (TypeError, ValueError):
+        pass
     return obj
 
 
@@ -116,6 +133,7 @@ def _strategy_display_name(raw_name: str) -> str:
     return name.strip() or "UserStrategy"
 
 
+from core.comparison_payload import build_comparison_payload
 from core.data_handler import DataHandler
 from core.ingestion import IngestionPipeline
 from core.engine import BacktestEngine
@@ -130,14 +148,18 @@ logger = logging.getLogger("trl")
 
 
 def _format_data_timestamp_error(error: Exception) -> str:
+    """
+    Only rewrite messages that are clearly pandas epoch/datetime bounds issues.
+    Avoid matching generic substrings like 'datetime' or 'timestamp' — they appear in many unrelated errors
+    (parquet, pyarrow, KeyError, etc.) and hide the real cause in the UI.
+    """
     msg = str(error)
     lowered = msg.lower()
-    timestamp_markers = (
-        "timestamp",
-        "out of bounds nanosecond timestamp",
-        "datetime",
-    )
-    if any(marker in lowered for marker in timestamp_markers):
+    if (
+        "out of bounds nanosecond timestamp" in lowered
+        or "timestamp parsing error" in lowered
+        or "nanosecond timestamp" in lowered
+    ):
         return (
             "Timestamp format error in uploaded data. Use a valid datetime column or epoch timestamps "
             "in seconds/milliseconds/microseconds/nanoseconds (Binance CSVs usually use 13-digit milliseconds)."
@@ -155,6 +177,7 @@ def _infer_ticker_from_filename(filename: str) -> str:
 # --- Pydantic Models ---
 class CompareRequest(BaseModel):
     execution_ids: List[int]
+
 
 # --- Module-level DB setup (H2: avoid recreating engine per request) ---
 os.makedirs("data/db", exist_ok=True)
@@ -206,6 +229,30 @@ def status():
 def strategy_templates():
     return JSONResponse(content={"templates": get_predefined_strategy_templates()})
 
+
+@app.get("/api/caches")
+def list_cache_files():
+    cache_dir = os.path.join("data", "db", "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_files = []
+    for name in sorted(os.listdir(cache_dir)):
+        if name.lower().endswith(".parquet"):
+            full_path = os.path.join(cache_dir, name)
+            try:
+                stat = os.stat(full_path)
+                cache_files.append(
+                    {
+                        "name": name,
+                        "path": full_path.replace("\\", "/"),
+                        "size_bytes": stat.st_size,
+                        "modified_at": datetime.datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                    }
+                )
+            except OSError:
+                continue
+    return JSONResponse(content={"caches": cache_files})
+
+
 @app.post("/api/backtest")
 async def run_backtest(
     strategy_code: str = Form(""),
@@ -216,8 +263,10 @@ async def run_backtest(
     long_window: int = Form(200),
     opt_short_min: int = Form(10),
     opt_short_max: int = Form(100),
+    opt_short_step: int = Form(10),
     opt_long_min: int = Form(100),
     opt_long_max: int = Form(300),
+    opt_long_step: int = Form(20),
     fee_rate: float = Form(0.001),
     commission_rate: float = Form(0.001),
     slippage_pct: float = Form(0.0005),
@@ -232,19 +281,21 @@ async def run_backtest(
     early_stopping_rounds: int = Form(0),
     ga_population_size: int = Form(20),
     ga_mutation_rate: float = Form(0.1),
-    ticker: str = Form("BTCUSDT"),
+    ticker: str = Form(""),
+    cache_file: str = Form(""),
     start_date: str = Form(""),
     end_date: str = Form(""),
+    fail_on_irregular_intervals: bool = Form(False),
     file: UploadFile = File(None)
 ):
     try:
-        # 1. Data Handler
-        dh = DataHandler()
-        
-        
+        resolved_cache_selection = ""
         filepath = "data/dummy_internal.csv"
         os.makedirs("data", exist_ok=True)
 
+        dh = DataHandler(max_close_jump_pct=1.0, fail_on_irregular_intervals=fail_on_irregular_intervals)
+
+        ticker_arg = (ticker or "").strip()
         if file is not None and file.filename:
             file.file.seek(0)
             raw_df = pd.read_csv(file.file)
@@ -262,13 +313,27 @@ async def run_backtest(
                 if "timestamp" not in raw_df.columns:
                     raw_df["timestamp"] = raw_df["datetime"]
 
-            dh.load_dataframe(raw_df, source_name=original_name, ticker=ticker)
+            label_ticker = ticker_arg.upper() if ticker_arg else _infer_ticker_from_filename(original_name)
+            dh.load_dataframe(raw_df, source_name=original_name, ticker=label_ticker)
         else:
-            # Check if optimized cache exists from IngestionPipeline
-            cache_path = "data/db/cache/UNKNOWN_latest.parquet"
-            if os.path.exists(cache_path):
+            cache_dir = os.path.join("data", "db", "cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            selected_cache = os.path.basename(cache_file.strip()) if cache_file else ""
+            if selected_cache:
+                cache_path = os.path.join(cache_dir, selected_cache)
+                if not os.path.exists(cache_path):
+                    raise ValueError(f"Selected cache file not found: {selected_cache}")
                 filepath = cache_path
-            else:
+                resolved_cache_selection = selected_cache
+            # Legacy: optional explicit ticker selects TICKER_latest.parquet
+            elif ticker_arg:
+                ticker_cache = os.path.join(cache_dir, f"{ticker_arg.upper()}_latest.parquet")
+                unknown_cache = os.path.join(cache_dir, "UNKNOWN_latest.parquet")
+                if os.path.exists(ticker_cache):
+                    filepath = ticker_cache
+                elif os.path.exists(unknown_cache):
+                    filepath = unknown_cache
+            if not os.path.exists(filepath):
                 # Fallback Dummy Data logic (M2: more realistic OHLC)
                 dates = pd.date_range("2022-01-01", periods=1000, freq="4h")
                 base = np.random.randn(1000).cumsum() + 100
@@ -399,9 +464,11 @@ async def run_backtest(
                 # MomentumV2Strategy: explicit RSI search space for random/grid/GA optimizers.
                 space = {'rsi_period': range(5, 31)}
             else:
+                ss = max(int(opt_short_step), 1)
+                ls = max(int(opt_long_step), 1)
                 space = {
-                    'short_window': range(opt_short_min, opt_short_max, 10),
-                    'long_window': range(opt_long_min, opt_long_max, 20)
+                    "short_window": range(int(opt_short_min), int(opt_short_max), ss),
+                    "long_window": range(int(opt_long_min), int(opt_long_max), ls),
                 }
             opt.set_search_space(space)
             best_params, best_score = opt.optimize(train_data)
@@ -425,13 +492,53 @@ async def run_backtest(
         rg = ReportGenerator(engine.equity_curve, initial_capital=initial_capital, trade_log=engine.trade_log)
         metrics = rg.calculate_metrics()
         
+        run_config = {
+            "config_version": 1,
+            "strategy_class": StrategyClass.__name__,
+            "strategy_code": strategy_code,
+            "mode": mode,
+            "train_ratio": train_ratio,
+            "initial_capital": initial_capital,
+            "short_window": short_window,
+            "long_window": long_window,
+            "opt_short_min": opt_short_min,
+            "opt_short_max": opt_short_max,
+            "opt_short_step": opt_short_step,
+            "opt_long_min": opt_long_min,
+            "opt_long_max": opt_long_max,
+            "opt_long_step": opt_long_step,
+            "fee_rate": fee_rate,
+            "commission_rate": commission_rate,
+            "slippage_pct": slippage_pct,
+            "stop_loss_pct": stop_loss_pct,
+            "take_profit_pct": take_profit_pct,
+            "hard_stop_loss_pct": hard_stop_loss_pct,
+            "position_size_fraction": position_size_fraction,
+            "use_regime_filter": use_regime_filter,
+            "optimization_algo": optimization_algo,
+            "objective_metric": objective_metric,
+            "opt_iterations": opt_iterations,
+            "early_stopping_rounds": early_stopping_rounds,
+            "ga_population_size": ga_population_size,
+            "ga_mutation_rate": ga_mutation_rate,
+            "ticker": ticker_arg or None,
+            "cache_file": resolved_cache_selection or None,
+            "data_path": filepath,
+            "start_date": start_date or None,
+            "end_date": end_date or None,
+            "fail_on_irregular_intervals": fail_on_irregular_intervals,
+            "best_params": best_params_found,
+            "periods_per_year": float(rg.periods_per_year) if getattr(rg, "periods_per_year", None) else None,
+        }
+
         # Save results to DB (FR-1.3)
         with Session(db_engine) as session:
             bt = Backtest(
                 run_date=datetime.datetime.utcnow(),
                 strategy_name=StrategyClass.__name__,
                 initial_capital=initial_capital,
-                final_balance=final_balance
+                final_balance=final_balance,
+                run_config_json=json.dumps(run_config, default=str),
             )
             session.add(bt)
             session.flush() # To get bt.id
@@ -618,10 +725,24 @@ def export_report(backtest_id: int):
         
         metrics_html = f"""
             <li><strong>Total Return:</strong> {pm.total_return}%</li>
+            <li><strong>Annualized Return:</strong> {pm.annualized_return}%</li>
             <li><strong>Sharpe Ratio:</strong> {pm.sharpe_ratio}</li>
             <li><strong>Max Drawdown:</strong> {pm.max_drawdown}%</li>
             <li><strong>Win Rate:</strong> {pm.win_rate}%</li>
         """
+        config_block = ""
+        if bt.run_config_json:
+            try:
+                cfg = json.loads(bt.run_config_json)
+                cfg_preview = html.escape(json.dumps(cfg, indent=2, default=str)[:12000])
+                config_block = f"""
+            <div class="card">
+                <h2>Run configuration (reproducibility)</h2>
+                <pre style="white-space: pre-wrap; font-size: 12px; max-height: 480px; overflow: auto;">{cfg_preview}</pre>
+            </div>
+                """
+            except json.JSONDecodeError:
+                config_block = ""
         trades_html = ""
         for t in trades[-20:]:
             trades_html += f"<tr><td>{t.exit_time}</td><td>{t.trade_type}</td><td>{t.exit_price}</td><td>{t.pnl}</td></tr>"
@@ -661,6 +782,7 @@ def export_report(backtest_id: int):
                     </tbody>
                 </table>
             </div>
+            {config_block}
         </body>
         </html>
         """
@@ -671,10 +793,17 @@ async def run_ingestion(
     source_type: str = Form("LOCAL_CSV"),
     source_uri: str = Form(""),
     ticker: str = Form("UNKNOWN"),
+    max_close_jump_pct: float = Form(1.0),
+    use_cache: bool = Form(True),
+    fail_on_irregular_intervals: bool = Form(False),
     file: UploadFile = File(None)
 ):
     try:
-        pipeline = IngestionPipeline()
+        jump = max_close_jump_pct if max_close_jump_pct > 0 else None
+        pipeline = IngestionPipeline(
+            max_close_jump_pct=jump,
+            fail_on_irregular_intervals=fail_on_irregular_intervals,
+        )
         
         if source_type == "LOCAL_CSV" and file and file.filename:
             # Save uploaded file temporarily to act as LOCAL_CSV
@@ -688,26 +817,104 @@ async def run_ingestion(
             if not ticker or ticker.upper() == "UNKNOWN":
                 ticker = _infer_ticker_from_filename(file.filename)
             
-        result = pipeline.run_pipeline(source_type=source_type, source_uri=source_uri, ticker=ticker, use_cache=True)
+        result = pipeline.run_pipeline(
+            source_type=source_type, source_uri=source_uri, ticker=ticker, use_cache=use_cache
+        )
         return result
     except Exception as e:
-        return JSONResponse(content={"status": "ERROR", "message": _format_data_timestamp_error(e)})
+        logger.exception("Ingestion pipeline failed: %s", e)
+        return JSONResponse(content={"status": "ERROR", "message": str(e)})
+
+def _dashboard_response_from_saved(session: Session, execution_id: int) -> Dict[str, Any]:
+    """Rebuild dashboard JSON from persisted curves (UC2)."""
+    bt = session.get(Backtest, execution_id)
+    pm = session.query(PerformanceMetrics).filter(PerformanceMetrics.backtest_id == execution_id).first()
+    if not bt or not pm:
+        raise HTTPException(status_code=404, detail="Backtest not found")
+    curve_df = _load_exec_series(pm.equity_curve_path or "")
+    trades_df = _load_exec_series(pm.trade_log_path or "")
+    equity_records: List[Dict[str, Any]] = []
+    if not curve_df.empty:
+        for _, row in curve_df.iterrows():
+            rec = {k: (str(v) if k == "timestamp" and v is not None else v) for k, v in row.items()}
+            equity_records.append(rec)
+    trade_records: List[Dict[str, Any]] = []
+    if not trades_df.empty:
+        for _, row in trades_df.iterrows():
+            rec = {k: (str(v) if k == "timestamp" and v is not None else v) for k, v in row.items()}
+            trade_records.append(rec)
+    init_cap = float(bt.initial_capital or 10000.0)
+    rg = ReportGenerator(equity_records, initial_capital=init_cap, trade_log=trade_records)
+    rg.calculate_metrics()
+    metrics = rg.metrics
+    monthly_returns = rg.monthly_returns
+    eq_api = _downsample_equity_curve(equity_records, trade_records)
+    trades_api = _trim_trade_log_for_api(trade_records)
+    best_params = None
+    run_cfg = None
+    if bt.run_config_json:
+        try:
+            run_cfg = json.loads(bt.run_config_json)
+            best_params = run_cfg.get("best_params")
+        except json.JSONDecodeError:
+            run_cfg = None
+    return _sanitize_for_json(
+        {
+            "success": True,
+            "metrics": metrics,
+            "monthly_returns": monthly_returns,
+            "equity_curve": eq_api,
+            "trade_log": trades_api,
+            "best_params": best_params,
+            "backtest_id": execution_id,
+            "series_truncated": len(eq_api) < len(equity_records),
+            "run_config": run_cfg,
+        }
+    )
+
+
+@app.get("/api/executions/{execution_id}")
+def get_execution_detail(execution_id: int):
+    """Load a single saved execution for the performance dashboard (UC2 FR-2.0)."""
+    with Session(db_engine) as session:
+        payload = _dashboard_response_from_saved(session, execution_id)
+    return JSONResponse(content=payload)
+
 
 @app.get("/api/executions")
-def get_executions():
-    """Returns a list of all historical backtest executions for comparison."""
+def get_executions(
+    strategy_name: Optional[str] = Query(None),
+    from_date: Optional[str] = Query(None),
+    to_date: Optional[str] = Query(None),
+):
+    """Historical backtest executions; optional filters (UC5 FR-5.1)."""
     with Session(db_engine) as session:
-        executions = session.query(Backtest, PerformanceMetrics).join(PerformanceMetrics).order_by(Backtest.id.desc()).all()
+        q = session.query(Backtest, PerformanceMetrics).join(
+            PerformanceMetrics, Backtest.id == PerformanceMetrics.backtest_id
+        )
+        if strategy_name and strategy_name.strip():
+            pat = f"%{strategy_name.strip().lower()}%"
+            q = q.filter(func.lower(Backtest.strategy_name).like(pat))
+        if from_date and str(from_date).strip():
+            fd = pd.to_datetime(from_date, utc=True).to_pydatetime().replace(tzinfo=None)
+            q = q.filter(Backtest.run_date >= fd)
+        if to_date and str(to_date).strip():
+            td = pd.to_datetime(to_date, utc=True).to_pydatetime().replace(tzinfo=None) + datetime.timedelta(days=1)
+            q = q.filter(Backtest.run_date < td)
+        executions = q.order_by(Backtest.id.desc()).all()
         res = []
         for bt, pm in executions:
-            res.append({
-                "id": bt.id,
-                "run_date": bt.run_date.isoformat(),
-                "total_return": pm.total_return,
-                "sharpe_ratio": pm.sharpe_ratio,
-                "max_drawdown": pm.max_drawdown,
-                "win_rate": pm.win_rate
-            })
+            res.append(
+                {
+                    "id": bt.id,
+                    "run_date": bt.run_date.isoformat() if bt.run_date else "",
+                    "strategy_name": bt.strategy_name,
+                    "total_return": pm.total_return,
+                    "sharpe_ratio": pm.sharpe_ratio,
+                    "max_drawdown": pm.max_drawdown,
+                    "win_rate": pm.win_rate,
+                }
+            )
         return res
 
 
@@ -715,75 +922,157 @@ def get_executions():
 @app.post("/api/compare")
 def compare_executions(req: CompareRequest):
     """Fetches metrics and equity curves for selected IDs, calculates deltas against the earliest selected run."""
-    if len(req.execution_ids) < 2:
-        raise HTTPException(status_code=400, detail="Must provide at least 2 execution IDs to compare.")
-        
-    with Session(db_engine) as session:
-        executions = session.query(Backtest, PerformanceMetrics).join(PerformanceMetrics).filter(Backtest.id.in_(req.execution_ids)).order_by(Backtest.id.asc()).all()
-        
-        if len(executions) < 2:
-            raise HTTPException(status_code=404, detail="Not all requested executions were found.")
-            
-        base_bt, base_pm = executions[0]
-        
-        comparison_results = []
-        curves = []
-        
-        for bt, pm in executions:
-            # Calculate Deltas against base
-            deltas = {
-                "total_return": round(pm.total_return - base_pm.total_return, 2),
-                "sharpe_ratio": round(pm.sharpe_ratio - base_pm.sharpe_ratio, 2),
-                "max_drawdown": round(pm.max_drawdown - base_pm.max_drawdown, 2),
-                "win_rate": round(pm.win_rate - base_pm.win_rate, 2),
-            }
-            
-            comparison_results.append({
-                "id": bt.id,
-                "run_date": bt.run_date.isoformat(),
-                "metrics": {
-                    "total_return": pm.total_return,
-                    "sharpe_ratio": pm.sharpe_ratio,
-                    "max_drawdown": pm.max_drawdown,
-                    "win_rate": pm.win_rate
-                },
-                "deltas": deltas if bt.id != base_bt.id else None
-            })
-            
-            if pm.equity_curve_path and os.path.exists(pm.equity_curve_path):
-                curve_df = _load_exec_series(pm.equity_curve_path)
-                curves.append({"id": bt.id, "curve": curve_df.to_dict(orient='records')})
-                
-        return JSONResponse(content=_sanitize_for_json({
-            "executions": comparison_results,
-            "curves": curves
-        }))
+    if len(set(req.execution_ids)) < 2:
+        raise HTTPException(status_code=400, detail="Must provide at least two distinct execution IDs to compare.")
+    try:
+        with Session(db_engine) as session:
+            payload = build_comparison_payload(session, req.execution_ids)
+    except ValueError as e:
+        msg = str(e)
+        code = 400 if "distinct" in msg.lower() else 404
+        raise HTTPException(status_code=code, detail=msg) from e
+    return JSONResponse(content=_sanitize_for_json(payload))
+
 
 @app.post("/api/export-comparison")
 def export_comparison(req: CompareRequest):
     """Exports the calculated deltas and metrics to a CSV string."""
-    data = compare_executions(req)
+    if len(set(req.execution_ids)) < 2:
+        raise HTTPException(status_code=400, detail="Must provide at least two distinct execution IDs to compare.")
+    try:
+        with Session(db_engine) as session:
+            data = build_comparison_payload(session, req.execution_ids)
+    except ValueError as e:
+        msg = str(e)
+        code = 400 if "distinct" in msg.lower() else 404
+        raise HTTPException(status_code=code, detail=msg) from e
     executions = data.get("executions", [])
-    
+
     output = StringIO()
     writer = csv.writer(output)
-    
-    headers = ["Execution ID", "Run Date", "Total Return (%)", "Delta Total Return", 
-               "Sharpe Ratio", "Delta Sharpe", "Max Drawdown (%)", "Delta Drawdown", 
-               "Win Rate (%)", "Delta Win Rate"]
+    headers = [
+        "Execution ID",
+        "Run Date",
+        "Strategy",
+        "Total Return (%)",
+        "Delta Total Return",
+        "Delta Total Return (%)",
+        "Sharpe Ratio",
+        "Delta Sharpe",
+        "Delta Sharpe (%)",
+        "Max Drawdown (%)",
+        "Delta Drawdown",
+        "Delta Drawdown (%)",
+        "Win Rate (%)",
+        "Delta Win Rate",
+        "Delta Win Rate (%)",
+        "Annualized Return (%)",
+    ]
     writer.writerow(headers)
-    
+
     for ex in executions:
         m = ex["metrics"]
         d = ex["deltas"] or {"total_return": 0, "sharpe_ratio": 0, "max_drawdown": 0, "win_rate": 0}
-        
-        writer.writerow([
-            ex["id"], ex["run_date"],
-            m["total_return"], d["total_return"],
-            m["sharpe_ratio"], d["sharpe_ratio"],
-            m["max_drawdown"], d["max_drawdown"],
-            m["win_rate"], d["win_rate"]
-        ])
-        
-    return PlainTextResponse(content=output.getvalue(), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=comparison_export.csv"})
+        dp = ex["deltas_pct"] or {"total_return": 0, "sharpe_ratio": 0, "max_drawdown": 0, "win_rate": 0}
+        writer.writerow(
+            [
+                ex["id"],
+                ex["run_date"],
+                ex.get("strategy_name") or "",
+                m["total_return"],
+                d["total_return"],
+                dp["total_return"],
+                m["sharpe_ratio"],
+                d["sharpe_ratio"],
+                dp["sharpe_ratio"],
+                m["max_drawdown"],
+                d["max_drawdown"],
+                dp["max_drawdown"],
+                m["win_rate"],
+                d["win_rate"],
+                dp["win_rate"],
+                m.get("annualized_return", ""),
+            ]
+        )
+
+    return PlainTextResponse(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=comparison_export.csv"},
+    )
+
+
+@app.post("/api/export-comparison-xlsx")
+def export_comparison_xlsx(req: CompareRequest):
+    """Optional XLSX export (UC5 FR-5.4). Requires openpyxl."""
+    if len(set(req.execution_ids)) < 2:
+        raise HTTPException(status_code=400, detail="Must provide at least two distinct execution IDs to compare.")
+    try:
+        from openpyxl import Workbook
+    except ImportError:
+        raise HTTPException(
+            status_code=501,
+            detail="Excel export requires openpyxl. Install with: pip install openpyxl",
+        ) from None
+    try:
+        with Session(db_engine) as session:
+            data = build_comparison_payload(session, req.execution_ids)
+    except ValueError as e:
+        msg = str(e)
+        code = 400 if "distinct" in msg.lower() else 404
+        raise HTTPException(status_code=code, detail=msg) from e
+    executions = data.get("executions", [])
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Comparison"
+    headers = [
+        "Execution ID",
+        "Run Date",
+        "Strategy",
+        "Total Return (%)",
+        "Delta TR",
+        "Delta TR (%)",
+        "Sharpe",
+        "Delta Sharpe",
+        "Delta Sharpe (%)",
+        "Max DD (%)",
+        "Delta DD",
+        "Delta DD (%)",
+        "Win Rate (%)",
+        "Delta WR",
+        "Delta WR (%)",
+        "Ann. Return (%)",
+    ]
+    ws.append(headers)
+    for ex in executions:
+        m = ex["metrics"]
+        d = ex["deltas"] or {k: 0 for k in ("total_return", "sharpe_ratio", "max_drawdown", "win_rate")}
+        dp = ex["deltas_pct"] or {k: 0 for k in ("total_return", "sharpe_ratio", "max_drawdown", "win_rate")}
+        ws.append(
+            [
+                ex["id"],
+                ex["run_date"],
+                ex.get("strategy_name") or "",
+                m["total_return"],
+                d["total_return"],
+                dp["total_return"],
+                m["sharpe_ratio"],
+                d["sharpe_ratio"],
+                dp["sharpe_ratio"],
+                m["max_drawdown"],
+                d["max_drawdown"],
+                dp["max_drawdown"],
+                m["win_rate"],
+                d["win_rate"],
+                dp["win_rate"],
+                m.get("annualized_return", ""),
+            ]
+        )
+    buf = BytesIO()
+    wb.save(buf)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=comparison_export.xlsx"},
+    )
 

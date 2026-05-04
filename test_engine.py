@@ -56,11 +56,11 @@ def test_validation_nan():
     df.loc[50, 'close'] = np.nan
     df.to_csv(filepath, index=False)
     
-    try:
-        dh.load_data(filepath)
-        print("FAIL: Did not raise exception on NaNs")
-    except ValueError as e:
-        print(f"PASS: Caught NaN exception: {e}")
+    dh.load_data(filepath)
+    if dh.is_ready and len(dh.data) == 99:
+        print("PASS: NaN row dropped during OHLCV clean; 99 rows remain.")
+    else:
+        print(f"FAIL: Expected 99 rows after NaN drop, got {len(dh.data)}")
 
 def test_validation_gap():
     print("Running test_validation_gap...")

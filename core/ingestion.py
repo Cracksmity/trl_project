@@ -1,54 +1,105 @@
 import os
 import re
+import tempfile
+import time
 from pathlib import Path
+from io import StringIO
+from typing import Dict, Any, Optional, Tuple
+
 import pandas as pd
 import requests
-from io import StringIO
-from typing import Dict, Any, Optional
+
+from core.data_handler import DataHandler
+
+
+def _write_parquet_atomic(df: pd.DataFrame, final_path: str, compression: Optional[str] = "snappy") -> None:
+    """Write parquet via temp file + os.replace (UC4 atomic partition writes)."""
+    final_dir = os.path.dirname(final_path) or "."
+    os.makedirs(final_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(suffix=".parquet.tmp", dir=final_dir)
+    os.close(fd)
+    try:
+        kwargs = {"engine": "pyarrow"}
+        if compression is not None:
+            kwargs["compression"] = compression
+        df.to_parquet(tmp_path, **kwargs)
+        os.replace(tmp_path, final_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
 
 class BaseExtractor:
     def extract(self, source_uri: str) -> pd.DataFrame:
         raise NotImplementedError("Subclasses must implement extract()")
 
+
 class LocalCSVExtractor(BaseExtractor):
     def extract(self, source_uri: str) -> pd.DataFrame:
         print(f"Extracting LOCAL_CSV from {source_uri}")
         try:
-            df = pd.read_csv(source_uri, engine='pyarrow')
+            df = pd.read_csv(source_uri, engine="pyarrow")
         except Exception:
             df = pd.read_csv(source_uri)
+        df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
         return df
+
 
 class HTTPExtractor(BaseExtractor):
     def extract(self, source_uri: str) -> pd.DataFrame:
         print(f"Extracting HTTP_URL from {source_uri}")
-        try:
-            response = requests.get(source_uri, timeout=30)
-            response.raise_for_status()
-            csv_data = StringIO(response.text)
-            df = pd.read_csv(csv_data)
-            return df
-        except Exception as e:
-            raise ValueError(f"Failed to extract from HTTP_URL: {str(e)}")
+        last_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                response = requests.get(source_uri, timeout=45)
+                response.raise_for_status()
+                csv_data = StringIO(response.text)
+                df = pd.read_csv(csv_data)
+                df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+                return df
+            except Exception as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(1.5**attempt)
+        raise ValueError(f"Failed to extract from HTTP_URL after retries: {last_err}")
+
 
 class IngestionPipeline:
     """
     Decoupled ETL Pipeline for Financial Market Data.
     Extracts from source via Strategy, validates/transforms schema, and loads to partitions/cache.
+
+    Sanitization (via DataHandler): invalid OHLCV rows removed, optional removal of rows whose
+    close jumps implausibly vs the previous close (default 100% threshold for major pairs).
     """
-    def __init__(self, data_dir: str = "data/db"):
+
+    def __init__(
+        self,
+        data_dir: str = "data/db",
+        max_close_jump_pct: Optional[float] = 1.0,
+        fail_on_irregular_intervals: bool = False,
+    ):
+        """
+        max_close_jump_pct: fraction vs previous close above which a row is dropped (1.0 = 100%).
+        None or <= 0 disables that filter (e.g. for extremely volatile micro-caps).
+        """
         self.data_dir = data_dir
         self.partitions_dir = os.path.join(self.data_dir, "partitions")
         self.cache_dir = os.path.join(self.data_dir, "cache")
-        
+        if max_close_jump_pct is not None and max_close_jump_pct <= 0:
+            max_close_jump_pct = None
+        self.max_close_jump_pct = max_close_jump_pct
+        self.fail_on_irregular_intervals = fail_on_irregular_intervals
+
         os.makedirs(self.partitions_dir, exist_ok=True)
         os.makedirs(self.cache_dir, exist_ok=True)
-        
-        self.extractors = {
-            "LOCAL_CSV": LocalCSVExtractor(),
-            "HTTP_URL": HTTPExtractor()
-        }
-        
+
+        self.extractors = {"LOCAL_CSV": LocalCSVExtractor(), "HTTP_URL": HTTPExtractor()}
+
     def extract(self, source_type: str, source_uri: str) -> pd.DataFrame:
         extractor = self.extractors.get(source_type)
         if not extractor:
@@ -68,118 +119,54 @@ class IngestionPipeline:
             return "UNKNOWN"
         return match.group(1).upper()
 
-    @staticmethod
-    def _normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
-        required_numeric = ['open', 'high', 'low', 'close', 'volume']
-        before_len = len(df)
-        for col in required_numeric:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
-        df = df.dropna(subset=required_numeric).reset_index(drop=True)
-        dropped = before_len - len(df)
-        if dropped > 0:
-            print(f"[Ingestion] Dropped {dropped} rows with invalid OHLCV values.")
-        if df.empty:
-            raise ValueError("Integrity Error: No valid OHLCV rows after numeric normalization.")
-        return df
-
-    def validate_and_transform(self, df: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    def validate_and_transform(self, df: pd.DataFrame, ticker: str) -> Tuple[pd.DataFrame, Dict[str, Any]]:
         """
         Transform step (FR-4.2).
-        Checks schema, injects ticker, drops duplicates, verifies timestamps.
+        Uses the same schema + timestamp + OHLCV rules as DataHandler so ingestion
+        accepts Binance, Kaggle-style CSVs, BOM headers, and drops bad tail rows.
+        Returns the cleaned frame plus a small sanitization report for API/UI.
         """
-        required_columns = ['timestamp', 'open', 'high', 'low', 'close', 'volume']
-        missing_cols = [col for col in required_columns if col not in df.columns]
-        
-        if missing_cols:
-            if len(df.columns) == 12:
-                # Binance format fallback
-                df.columns = ['timestamp', 'open', 'high', 'low', 'close', 'volume', 
-                              'close_time', 'qav', 'num_trades', 'tbbav', 'tbqav', 'ignore']
-            else:
-                raise ValueError(f"Integrity Error: Missing required columns: {missing_cols}")
-                
-        df = self._normalize_ohlcv(df)
+        df = df.copy().reset_index(drop=True)
+        df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
 
-        # Inject Ticker if missing
-        if 'ticker' not in df.columns:
-            df['ticker'] = ticker
-            
-        # Drop duplicates
-        df = df.drop_duplicates(subset=['timestamp'])
-        
-        df['timestamp'] = self._parse_timestamp_series(df['timestamp'])
-            
-        df = df.sort_values(by='timestamp').reset_index(drop=True)
-        df = df.set_index('timestamp', drop=False)
-        
-        # Check gaps
-        if len(df) > 1:
-            time_diffs = df['timestamp'].diff().dropna()
-            if not (time_diffs == time_diffs.iloc[0]).all():
-                raise ValueError("Integrity Error: Inconsistent time-series intervals (gaps detected).")
-                
-        return df
+        dh = DataHandler(
+            max_close_jump_pct=self.max_close_jump_pct,
+            fail_on_irregular_intervals=self.fail_on_irregular_intervals,
+        )
+        clean = dh.load_dataframe(df, source_name="ingestion.csv", ticker=ticker)
 
-    @staticmethod
-    def _parse_timestamp_series(timestamp_series: pd.Series) -> pd.Series:
-        """
-        Parse timestamps robustly across epoch units (s/ms/us/ns) and textual datetimes.
-        Prioritizes Binance-standard 13-digit millisecond epochs.
-        """
-        ts_numeric = pd.to_numeric(timestamp_series, errors='coerce')
-        numeric_mask = ts_numeric.notna()
+        rows_before_dedup = len(clean)
+        clean = clean.drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+        duplicate_rows_dropped = rows_before_dedup - len(clean)
+        if clean.empty:
+            raise ValueError("Integrity Error: No rows left after deduplication.")
 
-        if numeric_mask.any():
-            valid_numeric = ts_numeric[numeric_mask].astype('int64')
-            median_abs = float(valid_numeric.abs().median())
-            if median_abs >= 1e18:
-                unit = 'ns'
-            elif median_abs >= 1e15:
-                unit = 'us'
-            elif median_abs >= 1e12:
-                unit = 'ms'
-            else:
-                unit = 's'
-
-            parsed = pd.to_datetime(ts_numeric, unit=unit, errors='coerce', utc=True)
-            if (~numeric_mask).any():
-                parsed_text = pd.to_datetime(
-                    timestamp_series[~numeric_mask], errors='coerce', utc=True
-                )
-                parsed.loc[~numeric_mask] = parsed_text
-        else:
-            parsed = pd.to_datetime(timestamp_series, errors='coerce', utc=True)
-
-        invalid_count = int(parsed.isna().sum())
-        if invalid_count > 0:
-            raise ValueError(
-                f"Integrity Error: {invalid_count} invalid timestamp rows detected. "
-                "Expected ISO datetime strings or epoch timestamps in seconds/milliseconds/microseconds/nanoseconds "
-                "(Binance usually uses 13-digit milliseconds)."
-            )
-        return parsed
+        sanitization: Dict[str, Any] = {
+            "invalid_ohlc_rows_dropped": dh.last_invalid_ohlc_dropped,
+            "close_jump_outliers_dropped": dh.last_close_jump_outliers_dropped,
+            "max_close_jump_pct": self.max_close_jump_pct,
+            "duplicate_timestamp_rows_dropped": duplicate_rows_dropped,
+        }
+        return clean, sanitization
 
     def generate_partitions(self, df: pd.DataFrame):
         """
         Load step 1: Generate physical hierarchical partitions (FR-4.3).
         Groups by ticker and year, saves to data/partitions/TICKER/YEAR.parquet
         """
-        df['year'] = df['timestamp'].dt.year
-        
-        for (ticker_sym, year), group in df.groupby(['ticker', 'year']):
-            # Create ticker dir
+        df["year"] = df["timestamp"].dt.year
+
+        for (ticker_sym, year), group in df.groupby(["ticker", "year"]):
             ticker_dir = os.path.join(self.partitions_dir, str(ticker_sym))
             os.makedirs(ticker_dir, exist_ok=True)
-            
+
             file_name = f"{year}.parquet"
             file_path = os.path.join(ticker_dir, file_name)
-            
-            # Drop the helper column
-            group_clean = group.drop(columns=['year'])
-            group_clean.to_parquet(file_path, engine='pyarrow', compression='snappy')
-            
-        # Cleanup
-        df.drop(columns=['year'], inplace=True)
+
+            group_clean = group.drop(columns=["year"])
+            _write_parquet_atomic(group_clean, file_path, compression="snappy")
+
+        df.drop(columns=["year"], inplace=True)
 
     def generate_optimized_cache(self, df: pd.DataFrame, ticker: str = "UNKNOWN"):
         """
@@ -187,8 +174,8 @@ class IngestionPipeline:
         Creates a single, high-performance file for immediate engine ingestion.
         """
         cache_file = os.path.join(self.cache_dir, f"{ticker}_latest.parquet")
-        df.to_parquet(cache_file, engine='pyarrow', compression=None)
-        
+        _write_parquet_atomic(df, cache_file, compression=None)
+
     def run_pipeline(self, source_type: str, source_uri: str, ticker: str = "UNKNOWN", use_cache: bool = True) -> Dict[str, Any]:
         """
         Orchestrates the ETL.
@@ -199,21 +186,22 @@ class IngestionPipeline:
         # 1. Extract
         raw_df = self.extract(source_type, source_uri)
         initial_rows = len(raw_df)
-        
+
         # 2. Transform/Validate
-        clean_df = self.validate_and_transform(raw_df, ticker)
+        clean_df, sanitization = self.validate_and_transform(raw_df, ticker)
         clean_rows = len(clean_df)
-        
+
         # 3. Load
         self.generate_partitions(clean_df)
-        
+
         if use_cache:
             self.generate_optimized_cache(clean_df, ticker)
-            
+
         return {
             "status": "SUCCESS",
             "initial_rows": initial_rows,
             "cleaned_rows": clean_rows,
             "ticker": ticker,
-            "cache_generated": use_cache
+            "cache_generated": use_cache,
+            "sanitization": sanitization,
         }

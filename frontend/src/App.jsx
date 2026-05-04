@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import Editor from '@monaco-editor/react';
 import { 
   LineChart, Line, ScatterChart, Scatter, XAxis, YAxis, ZAxis, 
@@ -11,6 +11,34 @@ import { Activity, Code, Settings, BarChart2, PieChart, Database, GitCompare } f
 /** Vacío en desarrollo: Vite reenvía `/api` al backend (vite.config.js). En build sin proxy, define VITE_API_URL. */
 const API_BASE = import.meta.env.VITE_API_URL ?? '';
 const apiUrl = (path) => `${API_BASE}${path}`;
+
+const CUSTOM_STRATEGIES_STORAGE_KEY = 'trl_lab_custom_strategies_v1';
+
+function readCustomStrategiesFromStorage() {
+  try {
+    const raw = localStorage.getItem(CUSTOM_STRATEGIES_STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((x) => x && typeof x.name === 'string' && typeof x.code === 'string');
+  } catch {
+    return [];
+  }
+}
+
+function writeCustomStrategiesToStorage(items) {
+  localStorage.setItem(CUSTOM_STRATEGIES_STORAGE_KEY, JSON.stringify(items));
+}
+
+/** Matches backend optimization modes (see api/main.py). */
+function isOptimizationExecutionMode(modeValue) {
+  const m = (modeValue || '').trim().toUpperCase();
+  return (
+    m === 'OPTIMIZE' ||
+    m === 'HYPER-OPTIMIZATION + BACKTEST' ||
+    m === 'HYPER-OPTIMIZATION+BACKTEST'
+  );
+}
 const formatTooltipTimestamp = (value) => {
   const dt = new Date(value);
   if (Number.isNaN(dt.getTime())) return String(value);
@@ -115,15 +143,25 @@ export default function App() {
   
   // Strategy State
   const [strategyCode, setStrategyCode] = useState(DEFAULT_STRATEGY);
-  const [strategyTemplates, setStrategyTemplates] = useState(FALLBACK_TEMPLATES);
+  const [builtInTemplates, setBuiltInTemplates] = useState(FALLBACK_TEMPLATES);
+  const [customStrategies, setCustomStrategies] = useState(() => readCustomStrategiesFromStorage());
   const [selectedTemplate, setSelectedTemplate] = useState('');
+  const [saveStrategyModalOpen, setSaveStrategyModalOpen] = useState(false);
+  const [saveStrategyNameInput, setSaveStrategyNameInput] = useState('');
+
+  const strategyTemplates = useMemo(() => {
+    const customNames = new Set(customStrategies.map((c) => c.name));
+    const filteredBuilt = builtInTemplates.filter((b) => !customNames.has(b.name));
+    return [...filteredBuilt, ...customStrategies];
+  }, [builtInTemplates, customStrategies]);
   
   // Config State
   const [trainRatio, setTrainRatio] = useState(0.75);
   const [mode, setMode] = useState('OPTIMIZE');
   const [capital, setCapital] = useState(10000);
   const [file, setFile] = useState(null);
-  const [backtestTicker, setBacktestTicker] = useState('BTCUSDT');
+  const [cacheOptions, setCacheOptions] = useState([]);
+  const [selectedCacheFile, setSelectedCacheFile] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [commissionRate, setCommissionRate] = useState(0.001);
@@ -133,6 +171,13 @@ export default function App() {
   const [objectiveMetric, setObjectiveMetric] = useState('Total Return');
   const [optIterations, setOptIterations] = useState(50);
   const [earlyStoppingRounds, setEarlyStoppingRounds] = useState(0);
+  const [optShortMin, setOptShortMin] = useState(10);
+  const [optShortMax, setOptShortMax] = useState(100);
+  const [optShortStep, setOptShortStep] = useState(10);
+  const [optLongMin, setOptLongMin] = useState(100);
+  const [optLongMax, setOptLongMax] = useState(300);
+  const [optLongStep, setOptLongStep] = useState(20);
+  const [failOnIrregularIntervals, setFailOnIrregularIntervals] = useState(false);
   
   const [gaPopulationSize, setGaPopulationSize] = useState(20);
   const [gaMutationRate, setGaMutationRate] = useState(0.1);
@@ -148,6 +193,9 @@ export default function App() {
   const [ingestSourceType, setIngestSourceType] = useState('LOCAL_CSV');
   const [ingestUri, setIngestUri] = useState('');
   const [ingestTicker, setIngestTicker] = useState('UNKNOWN');
+  const [ingestMaxCloseJumpPct, setIngestMaxCloseJumpPct] = useState(1);
+  const [ingestUseCache, setIngestUseCache] = useState(true);
+  const [ingestStrictTimestamps, setIngestStrictTimestamps] = useState(false);
   const [ingestFile, setIngestFile] = useState(null);
   const [ingestResult, setIngestResult] = useState(null);
   const [isIngesting, setIsIngesting] = useState(false);
@@ -161,6 +209,9 @@ export default function App() {
   const [selectedRuns, setSelectedRuns] = useState([]);
   const [comparisonData, setComparisonData] = useState(null);
   const [isComparing, setIsComparing] = useState(false);
+  const [execStrategyFilter, setExecStrategyFilter] = useState('');
+  const [execFromDate, setExecFromDate] = useState('');
+  const [execToDate, setExecToDate] = useState('');
 
   const showApiError = (err, title = 'Error') => {
     setErrorTitle(title);
@@ -192,6 +243,9 @@ export default function App() {
     if (activeTab === 'compare') {
       fetchHistoricalRuns();
     }
+    if (activeTab === 'backtest') {
+      fetchCacheOptions();
+    }
   }, [activeTab]);
 
   useEffect(() => {
@@ -199,7 +253,7 @@ export default function App() {
       try {
         const res = await axios.get(apiUrl('/api/strategy-templates'));
         if (Array.isArray(res.data?.templates) && res.data.templates.length > 0) {
-          setStrategyTemplates(res.data.templates);
+          setBuiltInTemplates(res.data.templates);
         }
       } catch (err) {
         console.warn('Using fallback strategy templates.', err);
@@ -224,10 +278,55 @@ export default function App() {
 
   const fetchHistoricalRuns = async () => {
     try {
-      const res = await axios.get(apiUrl('/api/executions'));
-      setHistoricalRuns(res.data);
+      const params = {};
+      if (execStrategyFilter.trim()) params.strategy_name = execStrategyFilter.trim();
+      if (execFromDate.trim()) params.from_date = execFromDate.trim();
+      if (execToDate.trim()) params.to_date = execToDate.trim();
+      const res = await axios.get(apiUrl('/api/executions'), { params });
+      setHistoricalRuns(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
       console.error("Failed to fetch historical runs", err);
+      setHistoricalRuns([]);
+    }
+  };
+
+  const loadExecutionToDashboard = async (id) => {
+    setError(null);
+    setErrorTitle('Error');
+    try {
+      const res = await axios.get(apiUrl(`/api/executions/${id}`));
+      if (res.data?.success) {
+        setResults(res.data);
+        setActiveTab('dashboard');
+      } else {
+        setErrorTitle('Ejecución');
+        setError(res.data?.error || 'No se pudo cargar la ejecución.');
+      }
+    } catch (err) {
+      showApiError(err, 'Ejecución');
+    }
+  };
+
+  const compareBarData = useMemo(() => {
+    if (!comparisonData?.executions?.length) return [];
+    return comparisonData.executions.map((ex) => ({
+      label: `#${ex.id}`,
+      total_return: Number(ex.metrics?.total_return ?? 0),
+      win_rate: Number(ex.metrics?.win_rate ?? 0),
+    }));
+  }, [comparisonData]);
+
+  const fetchCacheOptions = async () => {
+    try {
+      const res = await axios.get(apiUrl('/api/caches'));
+      const caches = Array.isArray(res.data?.caches) ? res.data.caches : [];
+      setCacheOptions(caches);
+      if (caches.length > 0 && !selectedCacheFile) {
+        setSelectedCacheFile(caches[0].name);
+      }
+    } catch (err) {
+      console.error("Failed to fetch cache options", err);
+      setCacheOptions([]);
     }
   };
 
@@ -258,6 +357,21 @@ export default function App() {
       link.click();
     } catch (err) {
       console.error("Failed to export comparison", err);
+    }
+  };
+
+  const exportComparisonXlsx = async () => {
+    if (selectedRuns.length < 2) return;
+    try {
+      const res = await axios.post(apiUrl('/api/export-comparison-xlsx'), { execution_ids: selectedRuns }, { responseType: 'blob' });
+      const url = window.URL.createObjectURL(new Blob([res.data]));
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', 'comparison_export.xlsx');
+      document.body.appendChild(link);
+      link.click();
+    } catch (err) {
+      showApiError(err, 'Export Excel');
     }
   };
 
@@ -295,18 +409,22 @@ export default function App() {
     // Add default values for windows
     formData.append('short_window', 50);
     formData.append('long_window', 200);
-    formData.append('opt_short_min', 10);
-    formData.append('opt_short_max', 100);
-    formData.append('opt_long_min', 100);
-    formData.append('opt_long_max', 300);
+    formData.append('opt_short_min', optShortMin);
+    formData.append('opt_short_max', optShortMax);
+    formData.append('opt_short_step', optShortStep);
+    formData.append('opt_long_min', optLongMin);
+    formData.append('opt_long_max', optLongMax);
+    formData.append('opt_long_step', optLongStep);
+    formData.append('fail_on_irregular_intervals', failOnIrregularIntervals);
     formData.append('hard_stop_loss_pct', 0.03);
     formData.append('position_size_fraction', 0.2);
     formData.append('use_regime_filter', true);
     
     if (file) {
       formData.append('file', file);
+    } else if (selectedCacheFile) {
+      formData.append('cache_file', selectedCacheFile);
     }
-    formData.append('ticker', backtestTicker);
     if (startDate) {
       formData.append('start_date', startDate);
     }
@@ -348,7 +466,10 @@ export default function App() {
     formData.append('source_type', ingestSourceType);
     formData.append('source_uri', ingestUri);
     formData.append('ticker', ingestTicker);
-    
+    formData.append('max_close_jump_pct', String(ingestMaxCloseJumpPct));
+    formData.append('use_cache', String(ingestUseCache));
+    formData.append('fail_on_irregular_intervals', String(ingestStrictTimestamps));
+
     if (ingestSourceType === 'LOCAL_CSV' && ingestFile) {
       formData.append('file', ingestFile);
     }
@@ -368,6 +489,38 @@ export default function App() {
     }
   };
 
+  const openSaveStrategyModal = () => {
+    setSaveStrategyNameInput('');
+    setSaveStrategyModalOpen(true);
+  };
+
+  const confirmSaveStrategy = () => {
+    const name = saveStrategyNameInput.trim();
+    if (!name) {
+      window.alert('Please enter a strategy name.');
+      return;
+    }
+    const existingCustom = customStrategies.find((c) => c.name === name);
+    if (existingCustom) {
+      if (!window.confirm(`Replace existing custom strategy "${name}"?`)) return;
+    } else if (builtInTemplates.some((b) => b.name === name)) {
+      if (
+        !window.confirm(
+          `"${name}" matches a built-in template. Saving will add a custom version that appears in the list instead of the built-in entry for that name. Continue?`
+        )
+      ) {
+        return;
+      }
+    }
+    setCustomStrategies((prev) => {
+      const next = [...prev.filter((c) => c.name !== name), { name, code: strategyCode }];
+      writeCustomStrategiesToStorage(next);
+      return next;
+    });
+    setSelectedTemplate(name);
+    setSaveStrategyModalOpen(false);
+  };
+
   const getHeatmapColor = (val) => {
     if (val === 1.0) return '#1e293b'; // neutral diagonal
     if (val > 0.5) return `rgba(239, 68, 68, ${val})`; // red for high pos correlation
@@ -385,12 +538,39 @@ export default function App() {
     return { step: pt.step, portfolioEquity: combined };
   });
 
+  const brandLogoSrc = `${import.meta.env.BASE_URL}trl-lab-logo.png`;
+
   return (
-    <div className="app-container">
+    <div className="app-layout">
+      <header className="site-header" role="banner">
+        <div className="site-header__brand">
+          <img
+            className="site-header__logo"
+            src={brandLogoSrc}
+            alt=""
+            decoding="async"
+            fetchPriority="high"
+          />
+          <span className="site-header__wordmark">TRADING RESEARCH LAB</span>
+        </div>
+      </header>
+
+      <div className="app-container">
       <aside className="sidebar">
         <div>
-          <h2>Trading Research</h2>
-          <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem' }}>Laboratory V2.0</p>
+          <p
+            style={{
+              fontSize: '0.6875rem',
+              fontWeight: 600,
+              letterSpacing: '0.14em',
+              textTransform: 'uppercase',
+              color: 'var(--text-secondary)',
+              marginBottom: '6px',
+            }}
+          >
+            Workspace
+          </p>
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>Laboratory v2.0</p>
         </div>
         
         <nav style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '24px' }}>
@@ -478,7 +658,33 @@ export default function App() {
                 <label>Ticker Symbol</label>
                 <input type="text" placeholder="e.g. BTCUSDT" value={ingestTicker} onChange={(e) => setIngestTicker(e.target.value)} />
               </div>
-              
+
+              <div className="input-group">
+                <label>Max close jump vs prev bar (sanitizer)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  step={0.05}
+                  value={ingestMaxCloseJumpPct}
+                  onChange={(e) => setIngestMaxCloseJumpPct(Number(e.target.value))}
+                />
+                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '6px', marginBottom: 0 }}>
+                  1.0 = drop rows if |close − prev_close| &gt; 100% of prev_close (typical for BTC 4h). Use 0 to disable.
+                </p>
+              </div>
+
+              <div className="input-group" style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={ingestUseCache} onChange={(e) => setIngestUseCache(e.target.checked)} />
+                  Generate optimized cache (latest parquet)
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={ingestStrictTimestamps} onChange={(e) => setIngestStrictTimestamps(e.target.checked)} />
+                  Strict bar intervals (fail if spacing inconsistent)
+                </label>
+              </div>
+
               <button onClick={runIngestion} disabled={isIngesting} style={{ marginTop: '32px', width: '100%', background: 'var(--accent-purple)' }}>
                 {isIngesting ? <><div className="loader"></div> Executing Pipeline...</> : 'Run Ingestion Pipeline'}
               </button>
@@ -491,6 +697,15 @@ export default function App() {
                     <li>Raw Rows Extracted: {ingestResult.initial_rows}</li>
                     <li>Clean Rows Stored: {ingestResult.cleaned_rows}</li>
                     <li>Optimized Parquet Cache Generated: {ingestResult.cache_generated ? 'Yes' : 'No'}</li>
+                    {ingestResult.sanitization && (
+                      <>
+                        <li style={{ marginTop: '8px', color: 'var(--text-primary)' }}>Sanitization</li>
+                        <li>Invalid OHLC rows dropped: {ingestResult.sanitization.invalid_ohlc_rows_dropped}</li>
+                        <li>Close-jump outliers dropped: {ingestResult.sanitization.close_jump_outliers_dropped}</li>
+                        <li>Duplicate timestamps dropped: {ingestResult.sanitization.duplicate_timestamp_rows_dropped}</li>
+                        <li>Jump threshold used: {ingestResult.sanitization.max_close_jump_pct == null ? 'disabled' : ingestResult.sanitization.max_close_jump_pct}</li>
+                      </>
+                    )}
                   </ul>
                 </div>
               )}
@@ -505,11 +720,19 @@ export default function App() {
             <p style={{ color: 'var(--text-secondary)', marginBottom: '32px' }}>Analyze performance deltas across multiple historical executions.</p>
             
             <div style={{ display: 'flex', gap: '24px' }}>
-              <div className="glass-panel" style={{ flex: '0 0 350px', maxHeight: '600px', overflowY: 'auto' }}>
+              <div className="glass-panel" style={{ flex: '0 0 350px', maxHeight: '700px', overflowY: 'auto' }}>
                 <h3>Historical Executions</h3>
-                <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>Select 2 or more to compare</p>
+                <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '12px' }}>Select 2 or more to compare</p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '12px' }}>
+                  <input type="text" placeholder="Strategy name contains…" value={execStrategyFilter} onChange={(e) => setExecStrategyFilter(e.target.value)} style={{ padding: '8px' }} />
+                  <input type="date" value={execFromDate} onChange={(e) => setExecFromDate(e.target.value)} style={{ padding: '8px' }} />
+                  <input type="date" value={execToDate} onChange={(e) => setExecToDate(e.target.value)} style={{ padding: '8px' }} />
+                  <button type="button" onClick={fetchHistoricalRuns} style={{ padding: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-glass)', borderRadius: '4px', cursor: 'pointer' }}>
+                    Apply filters
+                  </button>
+                </div>
                 {historicalRuns.map(run => (
-                  <div key={run.id} style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', borderBottom: '1px solid var(--border-glass)' }}>
+                  <div key={run.id} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '12px', borderBottom: '1px solid var(--border-glass)' }}>
                     <input 
                       type="checkbox" 
                       checked={selectedRuns.includes(run.id)} 
@@ -518,10 +741,16 @@ export default function App() {
                         else setSelectedRuns(selectedRuns.filter(id => id !== run.id));
                       }}
                     />
-                    <div>
+                    <div style={{ flex: 1 }}>
                       <div style={{ fontWeight: 'bold' }}>Run #{run.id}</div>
+                      {run.strategy_name && (
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{run.strategy_name}</div>
+                      )}
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{new Date(run.run_date).toLocaleString()}</div>
                       <div style={{ fontSize: '0.75rem', color: 'var(--accent-green)' }}>Return: {run.total_return}% | Sharpe: {run.sharpe_ratio}</div>
+                      <button type="button" onClick={() => loadExecutionToDashboard(run.id)} style={{ marginTop: '6px', fontSize: '11px', padding: '4px 8px', cursor: 'pointer', borderRadius: '4px', border: '1px solid var(--accent-indigo)', background: 'transparent', color: 'var(--accent-indigo)' }}>
+                        Open in dashboard
+                      </button>
                     </div>
                   </div>
                 ))}
@@ -538,9 +767,12 @@ export default function App() {
               <div style={{ flex: 1 }}>
                 {comparisonData && (
                   <div className="animate-fade-in">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '8px' }}>
                       <h2 style={{ margin: 0 }}>Comparison Results</h2>
-                      <button onClick={exportComparison} style={{ background: 'var(--accent-purple)' }}>Export CSV Table</button>
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <button onClick={exportComparison} style={{ background: 'var(--accent-purple)' }}>Export CSV</button>
+                        <button onClick={exportComparisonXlsx} style={{ background: 'var(--accent-green)' }}>Export Excel</button>
+                      </div>
                     </div>
                     
                     <div className="glass-panel" style={{ marginBottom: '24px' }}>
@@ -550,11 +782,14 @@ export default function App() {
                           <tr style={{ borderBottom: '1px solid var(--border-glass)', textAlign: 'left' }}>
                             <th style={{ padding: '8px' }}>Run ID</th>
                             <th style={{ padding: '8px' }}>Return (%)</th>
-                            <th style={{ padding: '8px' }}>Δ Return</th>
+                            <th style={{ padding: '8px' }}>Δ Ret</th>
+                            <th style={{ padding: '8px' }}>Δ Ret %</th>
                             <th style={{ padding: '8px' }}>Sharpe</th>
-                            <th style={{ padding: '8px' }}>Δ Sharpe</th>
-                            <th style={{ padding: '8px' }}>Drawdown</th>
-                            <th style={{ padding: '8px' }}>Δ Drawdown</th>
+                            <th style={{ padding: '8px' }}>Δ Sh</th>
+                            <th style={{ padding: '8px' }}>Win%</th>
+                            <th style={{ padding: '8px' }}>Δ Win</th>
+                            <th style={{ padding: '8px' }}>DD</th>
+                            <th style={{ padding: '8px' }}>Δ DD</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -565,10 +800,13 @@ export default function App() {
                               <td style={{ padding: '8px', color: ex.deltas ? (ex.deltas.total_return >= 0 ? 'var(--accent-green)' : 'var(--accent-red)') : 'var(--text-secondary)' }}>
                                 {ex.deltas ? (ex.deltas.total_return > 0 ? `+${ex.deltas.total_return}` : ex.deltas.total_return) : 'BASE'}
                               </td>
+                              <td style={{ padding: '8px', fontSize: '11px' }}>{ex.deltas_pct ? `${ex.deltas_pct.total_return}%` : '—'}</td>
                               <td style={{ padding: '8px' }}>{ex.metrics.sharpe_ratio}</td>
                               <td style={{ padding: '8px', color: ex.deltas ? (ex.deltas.sharpe_ratio >= 0 ? 'var(--accent-green)' : 'var(--accent-red)') : 'var(--text-secondary)' }}>
                                 {ex.deltas ? (ex.deltas.sharpe_ratio > 0 ? `+${ex.deltas.sharpe_ratio}` : ex.deltas.sharpe_ratio) : 'BASE'}
                               </td>
+                              <td style={{ padding: '8px' }}>{ex.metrics.win_rate}</td>
+                              <td style={{ padding: '8px', fontSize: '11px' }}>{ex.deltas ? ex.deltas.win_rate : '—'}</td>
                               <td style={{ padding: '8px' }}>{ex.metrics.max_drawdown}</td>
                               <td style={{ padding: '8px', color: ex.deltas ? (ex.deltas.max_drawdown <= 0 ? 'var(--accent-green)' : 'var(--accent-red)') : 'var(--text-secondary)' }}>
                                 {ex.deltas ? (ex.deltas.max_drawdown > 0 ? `+${ex.deltas.max_drawdown}` : ex.deltas.max_drawdown) : 'BASE'}
@@ -578,6 +816,26 @@ export default function App() {
                         </tbody>
                       </table>
                     </div>
+
+                    {compareBarData.length > 0 && (
+                      <div className="glass-panel" style={{ marginBottom: '24px' }}>
+                        <h3 style={{ marginBottom: '16px' }}>Discrete metrics by run</h3>
+                        <div style={{ width: '100%', height: 300 }}>
+                          <ResponsiveContainer>
+                            <BarChart data={compareBarData}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
+                              <XAxis dataKey="label" stroke="var(--text-secondary)" tick={{ fontSize: 11 }} />
+                              <YAxis yAxisId="left" stroke="var(--text-secondary)" tick={{ fontSize: 11 }} />
+                              <YAxis yAxisId="right" orientation="right" stroke="var(--text-secondary)" tick={{ fontSize: 11 }} />
+                              <Tooltip contentStyle={{ backgroundColor: 'var(--bg-secondary)', border: '1px solid var(--border-glass)' }} />
+                              <Legend />
+                              <Bar yAxisId="left" dataKey="total_return" name="Total return (%)" fill="var(--accent-indigo)" />
+                              <Bar yAxisId="right" dataKey="win_rate" name="Win rate (%)" fill="var(--accent-green)" />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      </div>
+                    )}
                     
                     <div className="glass-panel">
                       <h3 style={{ marginBottom: '16px' }}>Overlaid Equity Curves</h3>
@@ -884,22 +1142,51 @@ export default function App() {
               <p style={{ color: 'var(--text-secondary)' }}>Code your trading logic in Python. The BacktestEngine will compile it in real-time.</p>
             </div>
             <div className="glass-panel" style={{ marginBottom: '16px' }}>
-              <div className="input-group" style={{ marginBottom: 0 }}>
-                <label>Plantilla de estrategia</label>
-                <select
-                  value={selectedTemplate}
-                  onChange={(e) => {
-                    const name = e.target.value;
-                    setSelectedTemplate(name);
-                    const tpl = strategyTemplates.find((t) => t.name === name);
-                    if (tpl) setStrategyCode(tpl.code);
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'flex-end',
+                  gap: '16px',
+                  marginBottom: 0,
+                }}
+              >
+                <div className="input-group" style={{ flex: '1 1 220px', marginBottom: 0 }}>
+                  <label>Strategy template</label>
+                  <select
+                    value={selectedTemplate}
+                    onChange={(e) => {
+                      const name = e.target.value;
+                      setSelectedTemplate(name);
+                      const tpl = strategyTemplates.find((t) => t.name === name);
+                      if (tpl) setStrategyCode(tpl.code);
+                    }}
+                  >
+                    <option value="">Custom / no template</option>
+                    {strategyTemplates.map((tpl) => (
+                      <option key={tpl.name} value={tpl.name}>
+                        {tpl.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={openSaveStrategyModal}
+                  style={{
+                    flex: '0 0 auto',
+                    padding: '10px 20px',
+                    fontWeight: 600,
+                    borderRadius: '8px',
+                    border: 'none',
+                    cursor: 'pointer',
+                    background: 'linear-gradient(135deg, var(--accent-indigo), #6366f1)',
+                    color: '#fff',
+                    boxShadow: '0 2px 12px rgba(99, 102, 241, 0.35)',
                   }}
                 >
-                  <option value="">Custom / No Template</option>
-                  {strategyTemplates.map((tpl) => (
-                    <option key={tpl.name} value={tpl.name}>{tpl.name}</option>
-                  ))}
-                </select>
+                  Save strategy
+                </button>
               </div>
             </div>
             
@@ -927,16 +1214,6 @@ export default function App() {
             <p style={{ color: 'var(--text-secondary)', marginBottom: '32px' }}>Configure structural parameters and data sources.</p>
             
             <div className="glass-panel" style={{ maxWidth: '600px' }}>
-              
-              <div className="input-group">
-                <label>Trading Pair</label>
-                <select value={backtestTicker} onChange={(e) => setBacktestTicker(e.target.value)}>
-                  <option value="BTCUSDT">BTC/USDT</option>
-                  <option value="ETHUSDT">ETH/USDT</option>
-                  <option value="BNBUSDT">BNB/USDT</option>
-                  <option value="SOLUSDT">SOL/USDT</option>
-                </select>
-              </div>
 
               <div className="input-group">
                 <label>Historical CSV Dataset</label>
@@ -947,6 +1224,28 @@ export default function App() {
                   style={{ padding: '8px' }}
                 />
                 <span style={{ fontSize: '12px', color: 'var(--text-secondary)'}}>If empty, Engine falls back to dummy data.</span>
+              </div>
+
+              <div className="input-group">
+                <label>Cached Dataset (Parquet)</label>
+                <select
+                  value={selectedCacheFile}
+                  onChange={(e) => setSelectedCacheFile(e.target.value)}
+                  disabled={cacheOptions.length === 0}
+                >
+                  {cacheOptions.length === 0 ? (
+                    <option value="">No caches found</option>
+                  ) : (
+                    cacheOptions.map((cache) => (
+                      <option key={cache.name} value={cache.name}>
+                        {cache.name}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  Used when no CSV file is selected.
+                </span>
               </div>
 
               <div style={{ display: 'flex', gap: '16px' }}>
@@ -978,16 +1277,6 @@ export default function App() {
                     }}
                   />
                 </div>
-              </div>
-
-              <div className="input-group">
-                <label>Walk-Forward Ratio (Train %)</label>
-                <input 
-                  type="number" 
-                  step="0.05" min="0.1" max="0.9"
-                  value={trainRatio}
-                  onChange={(e) => setTrainRatio(parseFloat(e.target.value))}
-                />
               </div>
 
               <div className="input-group">
@@ -1029,7 +1318,21 @@ export default function App() {
                 </select>
               </div>
 
-              {mode === 'OPTIMIZE' && (
+              {isOptimizationExecutionMode(mode) && (
+                <div className="input-group">
+                  <label>Walk-Forward Ratio (Train %)</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="0.9"
+                    value={trainRatio}
+                    onChange={(e) => setTrainRatio(parseFloat(e.target.value))}
+                  />
+                </div>
+              )}
+
+              {isOptimizationExecutionMode(mode) && (
                 <div className="glass-panel" style={{ marginTop: '16px', padding: '16px', background: 'var(--bg-secondary)' }}>
                   <h4 style={{marginTop: 0, marginBottom: '16px'}}>Optimization Settings</h4>
                   
@@ -1049,7 +1352,27 @@ export default function App() {
                       <option value="Sharpe Ratio">Sharpe Ratio</option>
                       <option value="Calmar Ratio">Calmar Ratio</option>
                       <option value="Win Rate">Win Rate</option>
+                      <option value="Max Drawdown">Max Drawdown</option>
                     </select>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginTop: '12px' }}>
+                    <div className="input-group">
+                      <label>Short min / max / step</label>
+                      <div style={{ display: 'flex', gap: '6px' }}>
+                        <input type="number" value={optShortMin} onChange={(e) => setOptShortMin(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" value={optShortMax} onChange={(e) => setOptShortMax(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" min={1} value={optShortStep} onChange={(e) => setOptShortStep(Number(e.target.value))} style={{ width: '100%' }} />
+                      </div>
+                    </div>
+                    <div className="input-group">
+                      <label>Long min / max / step</label>
+                      <div style={{ display: 'flex', gap: '6px' }}>
+                        <input type="number" value={optLongMin} onChange={(e) => setOptLongMin(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" value={optLongMax} onChange={(e) => setOptLongMax(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" min={1} value={optLongStep} onChange={(e) => setOptLongStep(Number(e.target.value))} style={{ width: '100%' }} />
+                      </div>
+                    </div>
                   </div>
                   
                   <div style={{ display: 'flex', gap: '16px' }}>
@@ -1092,6 +1415,13 @@ export default function App() {
                 </div>
               )}
 
+              <div className="input-group" style={{ marginTop: '20px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={failOnIrregularIntervals} onChange={(e) => setFailOnIrregularIntervals(e.target.checked)} />
+                  Strict timestamp spacing (reject uneven bar intervals)
+                </label>
+              </div>
+
               <button 
                 onClick={runBacktest} 
                 disabled={isLoading}
@@ -1108,6 +1438,81 @@ export default function App() {
           </div>
         )}
       </main>
+      </div>
+
+      {saveStrategyModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="save-strategy-title"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: '24px',
+          }}
+          onClick={() => setSaveStrategyModalOpen(false)}
+        >
+          <div
+            className="glass-panel"
+            style={{ maxWidth: '420px', width: '100%', padding: '24px' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="save-strategy-title" style={{ marginTop: 0 }}>
+              Save custom strategy
+            </h3>
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem', marginBottom: '16px' }}>
+              Enter a name to store the current editor code in this browser. It will appear under Strategy template.
+            </p>
+            <div className="input-group">
+              <label>Strategy name</label>
+              <input
+                type="text"
+                value={saveStrategyNameInput}
+                onChange={(e) => setSaveStrategyNameInput(e.target.value)}
+                placeholder="e.g. My RSI breakout"
+                autoFocus
+                style={{
+                  width: '100%',
+                  background: '#1e1e24',
+                  color: '#fff',
+                  border: '1px solid var(--border-glass)',
+                  borderRadius: '8px',
+                  padding: '10px 12px',
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') confirmSaveStrategy();
+                  if (e.key === 'Escape') setSaveStrategyModalOpen(false);
+                }}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '20px' }}>
+              <button type="button" onClick={() => setSaveStrategyModalOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmSaveStrategy}
+                style={{
+                  padding: '10px 18px',
+                  fontWeight: 600,
+                  border: 'none',
+                  borderRadius: '8px',
+                  cursor: 'pointer',
+                  background: 'linear-gradient(135deg, var(--accent-indigo), #6366f1)',
+                  color: '#fff',
+                }}
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -2,18 +2,30 @@ import pandas as pd
 import numpy as np
 import re
 from pathlib import Path
+from typing import Optional
 
 class DataHandler:
     """
     Handles loading, cleaning, validating, and splitting historical market data.
     Implements the Walk-Forward split for training and testing.
     """
-    def __init__(self):
+    def __init__(
+        self,
+        max_close_jump_pct: Optional[float] = 1.0,
+        fail_on_irregular_intervals: bool = False,
+    ):
+        """
+        max_close_jump_pct: if set (e.g. 1.0), drop rows whose close moves more than
+        that fraction vs the previous close (1.0 = 100%). None disables this filter.
+        fail_on_irregular_intervals: if True, non-constant bar spacing raises (UC1 strict validation).
+        """
         self.filepath = ""
         self.data = pd.DataFrame()
         self.train_data = pd.DataFrame()
         self.test_data = pd.DataFrame()
-        
+        self.max_close_jump_pct = max_close_jump_pct
+        self.fail_on_irregular_intervals = fail_on_irregular_intervals
+
         # State & Metrics
         self.total_raw_rows = 0
         self.cleaned_rows = 0
@@ -22,6 +34,8 @@ class DataHandler:
         self.test_data_size = 0
         self.is_ready = False
         self.validation_passed = False
+        self.last_invalid_ohlc_dropped = 0
+        self.last_close_jump_outliers_dropped = 0
 
     def load_data(self, filepath: str) -> pd.DataFrame:
         """
@@ -30,7 +44,9 @@ class DataHandler:
         self.filepath = filepath
         self.is_ready = False
         self.validation_passed = False
-        
+        self.last_invalid_ohlc_dropped = 0
+        self.last_close_jump_outliers_dropped = 0
+
         try:
             if filepath.endswith('.parquet'):
                 self.data = pd.read_parquet(filepath, engine='pyarrow')
@@ -39,6 +55,9 @@ class DataHandler:
                     self.data = pd.read_csv(filepath, engine='pyarrow')
                 except Exception:
                     self.data = pd.read_csv(filepath)
+
+            # Normalize index to avoid ambiguity when timestamp exists as both index and column.
+            self.data = self.data.reset_index(drop=True)
             
             self.data = self._normalize_market_schema(self.data, filepath=filepath)
             self.total_raw_rows = len(self.data)
@@ -67,7 +86,9 @@ class DataHandler:
         self.filepath = source_name
         self.is_ready = False
         self.validation_passed = False
-        self.data = data.copy()
+        self.last_invalid_ohlc_dropped = 0
+        self.last_close_jump_outliers_dropped = 0
+        self.data = data.copy().reset_index(drop=True)
         try:
             self.data = self._normalize_market_schema(self.data, filepath=source_name)
             if ticker and ticker.upper() != "UNKNOWN":
@@ -170,17 +191,20 @@ class DataHandler:
         # Sort values just in case
         self.data = self.data.sort_values(by='timestamp').reset_index(drop=True)
         
-        # Check for gaps in time-series data (warning, not fatal — real market data has natural gaps)
+        # Check for gaps in time-series data (warning by default; optional strict halt for SRS UC1)
         if len(self.data) > 1:
-            time_diffs = self.data['timestamp'].diff().dropna()
+            time_diffs = self.data["timestamp"].diff().dropna()
             if not (time_diffs == time_diffs.iloc[0]).all():
-                import warnings
-                warnings.warn(
-                    "Inconsistent time-series intervals detected (natural gaps like weekends/holidays). "
-                    "Proceeding with available data.",
-                    UserWarning
+                msg = (
+                    "Inconsistent time-series intervals detected (gaps or mixed bar sizes). "
+                    "Enable lenient mode (fail_on_irregular_intervals=false) to proceed with a warning."
                 )
-                
+                if self.fail_on_irregular_intervals:
+                    raise ValueError(msg)
+                import warnings
+
+                warnings.warn(msg + " Proceeding with available data.", UserWarning)
+
         self.validation_passed = True
 
     @staticmethod
@@ -188,6 +212,9 @@ class DataHandler:
         """
         Parse timestamps robustly across epoch units (s/ms/us/ns) and textual datetimes.
         Prioritizes Binance-standard 13-digit millisecond epochs.
+
+        May return NaT for rows that cannot be parsed; callers (_validate_timestamps) drop those
+        rows instead of failing the whole pipeline (e.g. corrupt last line in large CSV exports).
         """
         ts_numeric = pd.to_numeric(timestamp_series, errors='coerce')
         numeric_mask = ts_numeric.notna()
@@ -213,13 +240,6 @@ class DataHandler:
         else:
             parsed = pd.to_datetime(timestamp_series, errors='coerce', utc=True)
 
-        invalid_count = int(parsed.isna().sum())
-        if invalid_count > 0:
-            raise ValueError(
-                f"Timestamp parsing error: {invalid_count} invalid timestamp rows detected. "
-                "Expected ISO datetime strings or epoch timestamps in seconds/milliseconds/microseconds/nanoseconds "
-                "(Binance usually uses 13-digit milliseconds)."
-            )
         return parsed
 
     @staticmethod
@@ -245,8 +265,16 @@ class DataHandler:
         before_len = len(self.data)
         self.data = self.data.dropna(subset=numeric_cols).reset_index(drop=True)
         dropped = before_len - len(self.data)
+        self.last_invalid_ohlc_dropped = dropped
         if dropped > 0:
             print(f"[DataHandler] Dropped {dropped} rows with invalid OHLCV values.")
+
+        # Single-bar spikes vs previous close (corrupt merges / misaligned rows) blow up
+        # MA-based signals and mark-to-market PnL, especially for shorts.
+        if self.max_close_jump_pct is not None and self.max_close_jump_pct > 0:
+            self._drop_implausible_close_jumps(max_move_pct=self.max_close_jump_pct)
+        else:
+            self.last_close_jump_outliers_dropped = 0
 
         initial_nans = self.data.isnull().sum().sum()
         self.missing_values = initial_nans
@@ -255,6 +283,29 @@ class DataHandler:
             raise ValueError(f"ValueError: Data contains {initial_nans} missing values. Please clean your dataset before backtesting.")
         
         self.cleaned_rows = len(self.data)
+
+    def _drop_implausible_close_jumps(self, max_move_pct: float = 1.0) -> None:
+        """
+        Remove rows where close moves more than ``max_move_pct`` (e.g. 1.0 = 100%)
+        vs the previous bar's close. 4h BTC almost never has >100% bar-to-bar moves;
+        such rows are usually bad data and destabilize backtests.
+        """
+        if len(self.data) < 2:
+            self.last_close_jump_outliers_dropped = 0
+            return
+        c = self.data["close"].astype(float)
+        prev = c.shift(1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rel = (c - prev).abs() / prev.abs()
+        bad = prev.notna() & (prev != 0) & (rel > max_move_pct)
+        n = int(bad.sum())
+        self.last_close_jump_outliers_dropped = n
+        if n:
+            print(
+                f"[DataHandler] Dropped {n} row(s) with implausible close jump "
+                f"(>{max_move_pct:.0%} vs previous close)."
+            )
+            self.data = self.data.loc[~bad].reset_index(drop=True)
 
     def walk_forward_split(self, train_ratio: float = 0.75):
         """

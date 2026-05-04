@@ -1,6 +1,29 @@
 import pandas as pd
 import numpy as np
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
+
+# Seconds per Gregorian year (mean tropical year approximation for annualization).
+_SECONDS_PER_YEAR = 365.25 * 24 * 3600
+
+
+def infer_periods_per_year(timestamps: pd.Series) -> float:
+    """
+    Estimate bar frequency from median delta-t between sorted timestamps.
+    Returns equivalent bars per year for Sharpe sqrt annualization (min 1).
+    """
+    ts = pd.to_datetime(timestamps, errors="coerce", utc=True).dropna()
+    if len(ts) < 2:
+        return 252.0
+    deltas_sec = ts.sort_values().diff().dt.total_seconds().dropna()
+    deltas_sec = deltas_sec[deltas_sec > 0]
+    if deltas_sec.empty:
+        return 252.0
+    median_sec = float(deltas_sec.median())
+    if median_sec <= 0:
+        return 252.0
+    periods = _SECONDS_PER_YEAR / median_sec
+    return max(float(periods), 1.0)
+
 
 class ReportGenerator:
     """
@@ -12,17 +35,20 @@ class ReportGenerator:
         self.trade_log = pd.DataFrame(trade_log) if trade_log else pd.DataFrame()
         self.metrics = {}
         self.monthly_returns = []
+        self.periods_per_year: Optional[float] = None
 
     def calculate_metrics(self):
         """
         Calculates Sharpe Ratio, Max Drawdown, Total Return.
         """
         if self.equity_curve.empty:
+            self.periods_per_year = None
             return self.metrics
 
         # Convert timestamp to datetime if not already
         self.equity_curve['timestamp'] = pd.to_datetime(self.equity_curve['timestamp'])
-        
+        self.periods_per_year = infer_periods_per_year(self.equity_curve["timestamp"])
+
         # Calculate periodic returns
         self.equity_curve['pct_change'] = self.equity_curve['equity'].pct_change()
         self.equity_curve['pct_change'] = self.equity_curve['pct_change'].fillna(0)
@@ -33,13 +59,12 @@ class ReportGenerator:
         total_return = (final_equity - self.initial_capital) / self.initial_capital
         
         # -- Sharpe Ratio --
-        # Assuming proxy risk-free rate = 0
+        # Assuming proxy risk-free rate = 0; annualize using inferred bar frequency.
         mean_return = self.equity_curve['pct_change'].mean()
         std_return = self.equity_curve['pct_change'].std()
         
         if std_return > 0:
-            # Annualize (assuming 4h candles, approx 2190 periods per year)
-            sharpe_ratio = (mean_return / std_return) * np.sqrt(2190)
+            sharpe_ratio = (mean_return / std_return) * np.sqrt(self.periods_per_year)
         else:
             sharpe_ratio = 0.0
 

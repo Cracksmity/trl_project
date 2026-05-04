@@ -1,5 +1,5 @@
 import datetime
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, create_engine
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, create_engine, text
 from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
@@ -53,6 +53,7 @@ class Backtest(Base):
     run_date = Column(DateTime, default=datetime.datetime.utcnow)
     initial_capital = Column(Float)
     final_balance = Column(Float)
+    run_config_json = Column(Text, nullable=True)
 
     strategy = relationship("Strategy", back_populates="backtests")
     asset = relationship("Asset", back_populates="backtests")
@@ -91,4 +92,10 @@ class PerformanceMetrics(Base):
 def setup_database(db_url="sqlite:///trl_database.db"):
     engine = create_engine(db_url)
     Base.metadata.create_all(engine)
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            rows = conn.execute(text("PRAGMA table_info(backtests)")).fetchall()
+            col_names = [r[1] for r in rows]
+            if "run_config_json" not in col_names:
+                conn.execute(text("ALTER TABLE backtests ADD COLUMN run_config_json TEXT"))
     return engine

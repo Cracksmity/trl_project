@@ -98,4 +98,6 @@ def setup_database(db_url="sqlite:///trl_database.db"):
             col_names = [r[1] for r in rows]
             if "run_config_json" not in col_names:
                 conn.execute(text("ALTER TABLE backtests ADD COLUMN run_config_json TEXT"))
+            if "ticker" not in col_names:
+                conn.execute(text("ALTER TABLE backtests ADD COLUMN ticker VARCHAR(20)"))
     return engine

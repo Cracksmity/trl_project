@@ -1,3 +1,4 @@
+import ast
 import html
 import os
 import re
@@ -13,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import pandas as pd
 import numpy as np
 from sqlalchemy import func
@@ -144,6 +145,8 @@ from strategies.predefined_strategies import get_predefined_strategy_templates
 from db.models import setup_database, Backtest, Trade, PerformanceMetrics
 from sqlalchemy.orm import Session
 
+from openai import OpenAI
+
 logger = logging.getLogger("trl")
 
 
@@ -174,9 +177,291 @@ def _infer_ticker_from_filename(filename: str) -> str:
         return "UNKNOWN"
     return match.group(1).upper()
 
+
+def _resolve_backtest_ticker_for_save(dh: DataHandler, ticker_arg: str, data_path: str) -> Optional[str]:
+    """Prefer instrument column from loaded data, then explicit ticker, then filename stem."""
+    if dh.data is not None and len(dh.data) and "ticker" in dh.data.columns:
+        series = dh.data["ticker"].dropna()
+        if len(series):
+            sym = str(series.iloc[0]).strip().upper()
+            if sym:
+                return sym[:20]
+    ta = (ticker_arg or "").strip().upper()
+    if ta:
+        return ta[:20]
+    base = os.path.basename(data_path or "")
+    if base:
+        return _infer_ticker_from_filename(base)[:20]
+    return None
+
+
+def _display_ticker_for_export(bt: Backtest) -> str:
+    raw = (bt.ticker or "").strip()
+    if raw:
+        return raw.upper()
+    if bt.run_config_json:
+        try:
+            cfg = json.loads(bt.run_config_json)
+            t = cfg.get("ticker")
+            if t:
+                return str(t).strip().upper()
+        except json.JSONDecodeError:
+            pass
+    return "—"
+
+
+def _fmt_export_float(val: Any, suffix: str = "", decimals: int = 2) -> str:
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(x):
+        return "—"
+    return f"{x:.{decimals}f}{suffix}"
+
+
+def _export_report_error_page(backtest_id: int, message: str) -> str:
+    safe_msg = html.escape(message)
+    safe_id = html.escape(str(backtest_id))
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"/><title>Export failed</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:560px;margin:48px auto;padding:24px;color:#333}}</style>
+</head><body><h1>Report export failed</h1><p>Backtest ID: {safe_id}</p><p>{safe_msg}</p></body></html>"""
+
+
+def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: List[Trade]) -> str:
+    display_ticker = html.escape(_display_ticker_for_export(bt))
+    strat = html.escape(str(bt.strategy_name or "Strategy"))
+    run_dt = html.escape(str(bt.run_date) if bt.run_date else "—")
+    title_esc = html.escape(f"TRL Report #{bt.id}")
+
+    metrics_cards = f"""
+    <div class="metric"><span class="metric-label">Total return</span><span class="metric-value">{_fmt_export_float(pm.total_return)}%</span></div>
+    <div class="metric"><span class="metric-label">Annualized return</span><span class="metric-value">{_fmt_export_float(pm.annualized_return)}%</span></div>
+    <div class="metric"><span class="metric-label">Sharpe ratio</span><span class="metric-value">{_fmt_export_float(pm.sharpe_ratio, decimals=2)}</span></div>
+    <div class="metric"><span class="metric-label">Max drawdown</span><span class="metric-value">{_fmt_export_float(pm.max_drawdown)}%</span></div>
+    <div class="metric"><span class="metric-label">Win rate</span><span class="metric-value">{_fmt_export_float(pm.win_rate)}%</span></div>
+    """
+
+    init_cap = _fmt_export_float(bt.initial_capital, decimals=2)
+    fin_bal = _fmt_export_float(bt.final_balance, decimals=2)
+
+    config_block = ""
+    if bt.run_config_json:
+        try:
+            cfg = json.loads(bt.run_config_json)
+            cfg_preview = html.escape(json.dumps(cfg, indent=2, default=str)[:12000])
+            config_block = f"""
+            <section class="panel">
+                <h2>Run configuration</h2>
+                <pre class="config-pre">{cfg_preview}</pre>
+            </section>
+            """
+        except json.JSONDecodeError:
+            config_block = ""
+
+    trades_rows = ""
+    for t in trades[-20:]:
+        trades_rows += (
+            "<tr>"
+            f"<td>{html.escape(str(t.exit_time) if t.exit_time is not None else '—')}</td>"
+            f"<td>{html.escape(str(t.trade_type) if t.trade_type is not None else '—')}</td>"
+            f"<td>{html.escape(str(t.exit_price) if t.exit_price is not None else '—')}</td>"
+            f"<td>{html.escape(str(t.pnl) if t.pnl is not None else '—')}</td>"
+            "</tr>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <title>{title_esc}</title>
+    <style>
+        :root {{
+            --bg: #f0f2f5;
+            --surface: #ffffff;
+            --text: #1a1d21;
+            --muted: #5c6570;
+            --accent: #2563eb;
+            --accent-soft: #eff6ff;
+            --border: #e2e6eb;
+            --radius: 12px;
+            --shadow: 0 1px 3px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.04);
+        }}
+        * {{ box-sizing: border-box; }}
+        body {{
+            font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+            margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.5;
+        }}
+        .wrap {{ max-width: 960px; margin: 0 auto; padding: 32px 20px 48px; }}
+        .hero {{
+            background: linear-gradient(135deg, var(--surface) 0%, var(--accent-soft) 100%);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 28px 32px;
+            box-shadow: var(--shadow);
+            margin-bottom: 28px;
+        }}
+        .hero-top {{ display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }}
+        .brand {{ font-size: 0.85rem; font-weight: 600; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; }}
+        .ticker-pill {{
+            display: inline-block;
+            font-size: 1.75rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            background: var(--surface);
+            color: var(--accent);
+            padding: 10px 18px;
+            border-radius: 10px;
+            border: 2px solid var(--accent);
+            box-shadow: var(--shadow);
+        }}
+        .hero-meta {{ color: var(--muted); font-size: 0.95rem; margin-top: 12px; }}
+        .hero-meta strong {{ color: var(--text); }}
+        .panel {{
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 24px 28px;
+            margin-bottom: 24px;
+            box-shadow: var(--shadow);
+        }}
+        .panel h2 {{
+            margin: 0 0 18px;
+            font-size: 1.1rem;
+            font-weight: 600;
+            color: var(--text);
+        }}
+        .metrics-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+            gap: 14px;
+        }}
+        .metric {{
+            background: var(--accent-soft);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 14px 16px;
+        }}
+        .metric-label {{
+            display: block;
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--muted);
+            margin-bottom: 6px;
+        }}
+        .metric-value {{
+            font-size: 1.35rem;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            color: var(--text);
+        }}
+        .capital-row {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 24px;
+        }}
+        .capital-item span:first-child {{
+            display: block;
+            font-size: 0.8rem;
+            color: var(--muted);
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }}
+        .capital-item span:last-child {{
+            font-size: 1.2rem;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+        }}
+        table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
+        th, td {{ padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); }}
+        th {{
+            background: #f8fafc;
+            font-weight: 600;
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--muted);
+        }}
+        tbody tr:hover {{ background: #fafbfc; }}
+        .config-pre {{
+            white-space: pre-wrap;
+            word-break: break-word;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 12px;
+            line-height: 1.45;
+            max-height: 420px;
+            overflow: auto;
+            margin: 0;
+            padding: 16px;
+            background: #f8fafc;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+        }}
+    </style>
+</head>
+<body>
+    <div class="wrap">
+        <header class="hero">
+            <div class="hero-top">
+                <div>
+                    <div class="brand">Trading Research Lab</div>
+                    <h1 style="margin:8px 0 0;font-size:1.35rem;font-weight:600">Performance report</h1>
+                    <p class="hero-meta">
+                        Execution <strong>#{bt.id}</strong>
+                        · Strategy <strong>{strat}</strong><br/>
+                        Run date <strong>{run_dt}</strong>
+                    </p>
+                </div>
+                <div class="ticker-pill" title="Instrument">{display_ticker}</div>
+            </div>
+        </header>
+
+        <section class="panel">
+            <h2>Key performance metrics</h2>
+            <div class="metrics-grid">{metrics_cards}</div>
+        </section>
+
+        <section class="panel">
+            <h2>Capital</h2>
+            <div class="capital-row">
+                <div class="capital-item"><span>Initial capital</span><span>${init_cap}</span></div>
+                <div class="capital-item"><span>Final balance</span><span>${fin_bal}</span></div>
+            </div>
+        </section>
+
+        <section class="panel">
+            <h2>Recent trades (last 20)</h2>
+            <table>
+                <thead>
+                    <tr><th>Time</th><th>Action</th><th>Exit price</th><th>PnL</th></tr>
+                </thead>
+                <tbody>{trades_rows}</tbody>
+            </table>
+        </section>
+        {config_block}
+    </div>
+</body>
+</html>"""
+
+
 # --- Pydantic Models ---
 class CompareRequest(BaseModel):
     execution_ids: List[int]
+
+
+class GenerateAiStrategyRequest(BaseModel):
+    user_prompt: Optional[str] = Field(
+        default=None,
+        description="Optional instructions for the model (defaults to a generic strategy-generation prompt).",
+    )
 
 
 # --- Module-level DB setup (H2: avoid recreating engine per request) ---
@@ -209,6 +494,112 @@ def _validate_strategy_code(code: str):
         if pattern.search(code):
             raise ValueError(f"Security Error: Function '{func}()' is not allowed in strategy code.")
 
+
+def _strip_markdown_code_fences(raw: str) -> str:
+    """Remove accidental ``` / ```python wrappers from model output."""
+    if not raw:
+        return ""
+    s = raw.strip()
+    if not s.startswith("```"):
+        return s
+    newline = s.find("\n")
+    if newline == -1:
+        return s[3:].replace("`", "").strip()
+    body = s[newline + 1 :]
+    if body.rstrip().endswith("```"):
+        body = body.rstrip()[:-3].rstrip()
+    return body.strip()
+
+
+_AI_STRATEGY_RUNTIME_NOTE = (
+    "Runtime compatibility: the backtest sandbox injects globals Strategy, pd (pandas), and np (numpy). "
+    "Write code like the built-in Strategy Lab templates — typically a single class using Strategy, pd, np "
+    "without importing os, sys, subprocess, pathlib, socket, or other blocked modules."
+)
+
+_AI_STRATEGY_SYSTEM_PROMPT = (
+    "You are an expert Quant Developer. Generate a full Python trading strategy.\n"
+    "STRICT REQUIREMENTS:\n\n"
+    "The code must be a class inheriting from Strategy.\n\n"
+    "You must implement __init__, generate_signals(self, data), and set_parameters(self, params).\n\n"
+    "The data parameter in generate_signals is a pandas DataFrame with columns: "
+    "'open', 'high', 'low', 'close', 'volume'.\n\n"
+    "The logic must be vectorized using pandas. The method generate_signals must return the DataFrame "
+    "with a new column named 'signal', where 1 = long, -1 = short, 0 = neutral.\n\n"
+    "Manage NaNs using .ffill().fillna(0).\n\n"
+    "Return ONLY valid Python code. Do not include markdown code blocks like python... "
+    "or any other text.\n\n"
+    "Your output structure must perfectly match the code style and method definitions "
+    "seen in the existing Strategyes.\n\n"
+    "PARAMETER CONVENTIONS (MANDATORY for optimizer compatibility):\n"
+    "__init__ MUST accept ONLY parameters from this exact whitelist: "
+    "short_window: int, long_window: int, rsi_period: int. Use ONE of these two signatures:\n"
+    "  (a) def __init__(self, short_window: int = <N>, long_window: int = <M>):  "
+    "for moving-average / windowed strategies\n"
+    "  (b) def __init__(self, rsi_period: int = <N>):  for RSI / oscillator strategies\n"
+    "Do NOT add any other __init__ parameters (no lookback, atr_period, vwap_period, "
+    "bb_window, bb_std, threshold, etc.). Encode every other threshold or constant directly "
+    "inside generate_signals as a hardcoded number.\n"
+    "set_parameters MUST update only the same attributes used in __init__ "
+    "(short_window/long_window OR rsi_period).\n"
+    "The class name must be a concise descriptive PascalCase identifier ending in 'Strategy'.\n\n"
+    + _AI_STRATEGY_RUNTIME_NOTE
+)
+
+_ALLOWED_AI_INIT_PARAMS = {"short_window", "long_window", "rsi_period"}
+
+
+def _validate_ai_strategy_compat(code: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Parse generated code and verify it conforms to the optimizer-compatible contract.
+    Returns (class_name, error_message). class_name is set only when code is compatible.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return None, f"Generated code has a syntax error ({e.msg} at line {e.lineno})."
+
+    strategy_class: Optional[ast.ClassDef] = None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and any(
+            isinstance(b, ast.Name) and b.id == "Strategy" for b in node.bases
+        ):
+            strategy_class = node
+            break
+    if strategy_class is None:
+        return None, "Generated code does not define a class inheriting from Strategy."
+
+    methods = {n.name for n in strategy_class.body if isinstance(n, ast.FunctionDef)}
+    missing = {"__init__", "generate_signals", "set_parameters"} - methods
+    if missing:
+        return None, f"Generated class is missing required methods: {sorted(missing)}."
+
+    init_method = next(
+        n for n in strategy_class.body
+        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+    )
+    init_params = [a.arg for a in init_method.args.args if a.arg != "self"]
+    extras = [p for p in init_params if p not in _ALLOWED_AI_INIT_PARAMS]
+    if extras:
+        return None, (
+            f"Generated strategy uses unsupported __init__ parameters: {extras}. "
+            f"Only {sorted(_ALLOWED_AI_INIT_PARAMS)} are allowed for optimizer compatibility. "
+            "Click Generate AI Strategy again."
+        )
+    has_windows = {"short_window", "long_window"}.issubset(init_params)
+    has_rsi = "rsi_period" in init_params
+    if not (has_windows or has_rsi):
+        return None, (
+            "Generated strategy must accept either (short_window, long_window) or (rsi_period). "
+            "Click Generate AI Strategy again."
+        )
+    return strategy_class.name, None
+
+_DEFAULT_AI_USER_PROMPT = (
+    "Generate a novel systematic trading strategy suitable for OHLCV crypto/equity bars."
+)
+
+
 app = FastAPI(title="Trading Research Lab API")
 
 # Allow CORS for Vite frontend
@@ -228,6 +619,66 @@ def status():
 @app.get("/api/strategy-templates")
 def strategy_templates():
     return JSONResponse(content={"templates": get_predefined_strategy_templates()})
+
+
+@app.post("/api/generate_ai_strategy")
+def generate_ai_strategy(req: GenerateAiStrategyRequest):
+    """
+    Uses OpenAI to synthesize Strategy-subclass Python code for the Strategy Lab editor.
+
+    =========================================================================
+    *** OPENAI API KEY — YOU MUST CONFIGURE THIS YOURSELF ***
+    Set the environment variable OPENAI_API_KEY before starting the API server
+    (e.g. PowerShell: $env:OPENAI_API_KEY = "sk-..." ; uvicorn ...).
+    Do NOT paste real keys into source code or commit them to git.
+    Optional: OPENAI_MODEL selects the chat model (see OpenAI docs for IDs available on your account).
+    =========================================================================
+    """
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "error": (
+                    "OPENAI_API_KEY is not set on the server. "
+                    "Add your API key to the environment and restart the API."
+                ),
+            },
+        )
+
+    model = os.getenv("OPENAI_MODEL", "gpt-5.5")
+    user_message = (req.user_prompt or "").strip() or _DEFAULT_AI_USER_PROMPT
+
+    try:
+        client = OpenAI(api_key=api_key)
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _AI_STRATEGY_SYSTEM_PROMPT},
+                {"role": "user", "content": user_message},
+            ],
+        )
+        raw = completion.choices[0].message.content
+        if raw is None or not str(raw).strip():
+            return JSONResponse(
+                content={
+                    "success": False,
+                    "error": "OpenAI returned empty content. Try again or change OPENAI_MODEL.",
+                }
+            )
+        code = _strip_markdown_code_fences(str(raw))
+        class_name, compat_error = _validate_ai_strategy_compat(code)
+        if compat_error:
+            return JSONResponse(content={"success": False, "error": compat_error, "code": code})
+        return JSONResponse(
+            content={"success": True, "code": code, "class_name": class_name}
+        )
+    except Exception as e:
+        logger.exception("generate_ai_strategy failed: %s", e)
+        return JSONResponse(
+            content={"success": False, "error": f"OpenAI request failed: {e}"},
+        )
 
 
 @app.get("/api/caches")
@@ -491,7 +942,9 @@ async def run_backtest(
         # 6. Metrics & Reporting
         rg = ReportGenerator(engine.equity_curve, initial_capital=initial_capital, trade_log=engine.trade_log)
         metrics = rg.calculate_metrics()
-        
+
+        resolved_ticker = _resolve_backtest_ticker_for_save(dh, ticker_arg, filepath)
+
         run_config = {
             "config_version": 1,
             "strategy_class": StrategyClass.__name__,
@@ -521,7 +974,7 @@ async def run_backtest(
             "early_stopping_rounds": early_stopping_rounds,
             "ga_population_size": ga_population_size,
             "ga_mutation_rate": ga_mutation_rate,
-            "ticker": ticker_arg or None,
+            "ticker": resolved_ticker,
             "cache_file": resolved_cache_selection or None,
             "data_path": filepath,
             "start_date": start_date or None,
@@ -536,6 +989,7 @@ async def run_backtest(
             bt = Backtest(
                 run_date=datetime.datetime.utcnow(),
                 strategy_name=StrategyClass.__name__,
+                ticker=resolved_ticker,
                 initial_capital=initial_capital,
                 final_balance=final_balance,
                 run_config_json=json.dumps(run_config, default=str),
@@ -715,78 +1169,27 @@ def get_analytics():
 
 @app.get("/api/export/{backtest_id}")
 def export_report(backtest_id: int):
-    with Session(db_engine) as session:
-        bt = session.query(Backtest).filter(Backtest.id == backtest_id).first()
-        if not bt:
-            raise HTTPException(status_code=404, detail="Backtest not found")
-            
-        pm = session.query(PerformanceMetrics).filter(PerformanceMetrics.backtest_id == backtest_id).first()
-        trades = session.query(Trade).filter(Trade.backtest_id == backtest_id).all()
-        
-        metrics_html = f"""
-            <li><strong>Total Return:</strong> {pm.total_return}%</li>
-            <li><strong>Annualized Return:</strong> {pm.annualized_return}%</li>
-            <li><strong>Sharpe Ratio:</strong> {pm.sharpe_ratio}</li>
-            <li><strong>Max Drawdown:</strong> {pm.max_drawdown}%</li>
-            <li><strong>Win Rate:</strong> {pm.win_rate}%</li>
-        """
-        config_block = ""
-        if bt.run_config_json:
-            try:
-                cfg = json.loads(bt.run_config_json)
-                cfg_preview = html.escape(json.dumps(cfg, indent=2, default=str)[:12000])
-                config_block = f"""
-            <div class="card">
-                <h2>Run configuration (reproducibility)</h2>
-                <pre style="white-space: pre-wrap; font-size: 12px; max-height: 480px; overflow: auto;">{cfg_preview}</pre>
-            </div>
-                """
-            except json.JSONDecodeError:
-                config_block = ""
-        trades_html = ""
-        for t in trades[-20:]:
-            trades_html += f"<tr><td>{t.exit_time}</td><td>{t.trade_type}</td><td>{t.exit_price}</td><td>{t.pnl}</td></tr>"
+    try:
+        with Session(db_engine) as session:
+            bt = session.query(Backtest).filter(Backtest.id == backtest_id).first()
+            if not bt:
+                raise HTTPException(status_code=404, detail="Backtest not found")
 
-        html = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>TRL Backtest Report #{bt.id}</title>
-            <style>
-                body {{ font-family: Arial, sans-serif; margin: 40px; background-color: #f4f4f9; color: #333; }}
-                h1, h2 {{ color: #2c3e50; }}
-                .card {{ background: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin-bottom: 20px; }}
-                ul {{ list-style-type: none; padding: 0; }}
-                li {{ padding: 8px 0; border-bottom: 1px solid #eee; }}
-                table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
-                th, td {{ padding: 10px; text-align: left; border-bottom: 1px solid #ddd; }}
-                th {{ background-color: #2c3e50; color: white; }}
-            </style>
-        </head>
-        <body>
-            <h1>Trading Research Lab - Performance Report #{bt.id}</h1>
-            <p>Run Date: {bt.run_date}</p>
-            <div class="card">
-                <h2>Key Metrics</h2>
-                <ul>{metrics_html}</ul>
-            </div>
-            
-            <div class="card">
-                <h2>Recent Trades (Last 20)</h2>
-                <table>
-                    <thead>
-                        <tr><th>Time</th><th>Action</th><th>Price</th><th>PnL</th></tr>
-                    </thead>
-                    <tbody>
-                        {trades_html}
-                    </tbody>
-                </table>
-            </div>
-            {config_block}
-        </body>
-        </html>
-        """
-        return HTMLResponse(content=html)
+            pm = session.query(PerformanceMetrics).filter(PerformanceMetrics.backtest_id == backtest_id).first()
+            if not pm:
+                raise HTTPException(status_code=404, detail="Metrics not found for this execution")
+
+            trades = session.query(Trade).filter(Trade.backtest_id == backtest_id).all()
+            html = _render_backtest_report_html(bt, pm, trades)
+            return HTMLResponse(content=html)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Export report failed for backtest_id=%s", backtest_id)
+        return HTMLResponse(
+            status_code=500,
+            content=_export_report_error_page(backtest_id, str(e)),
+        )
 
 @app.post("/api/ingest")
 async def run_ingestion(

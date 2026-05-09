@@ -30,6 +30,21 @@ function writeCustomStrategiesToStorage(items) {
   localStorage.setItem(CUSTOM_STRATEGIES_STORAGE_KEY, JSON.stringify(items));
 }
 
+/** Strip ```python ... ``` or ``` ... ``` wrappers if the model ignores instructions. */
+function stripMarkdownCodeFences(text) {
+  if (text == null || typeof text !== 'string') return '';
+  let s = text.trim();
+  if (!s.startsWith('```')) return s;
+  const newline = s.indexOf('\n');
+  if (newline === -1) return s.slice(3).replace(/`/g, '').trim();
+  let body = s.slice(newline + 1);
+  const trimmedEnd = body.trimEnd();
+  if (trimmedEnd.endsWith('```')) {
+    body = trimmedEnd.slice(0, -3).trimEnd();
+  }
+  return body.trim();
+}
+
 /** Matches backend optimization modes (see api/main.py). */
 function isOptimizationExecutionMode(modeValue) {
   const m = (modeValue || '').trim().toUpperCase();
@@ -148,6 +163,8 @@ export default function App() {
   const [selectedTemplate, setSelectedTemplate] = useState('');
   const [saveStrategyModalOpen, setSaveStrategyModalOpen] = useState(false);
   const [saveStrategyNameInput, setSaveStrategyNameInput] = useState('');
+  const [isAiGeneratingStrategy, setIsAiGeneratingStrategy] = useState(false);
+  const [aiGeneratedStrategyName, setAiGeneratedStrategyName] = useState('');
 
   const strategyTemplates = useMemo(() => {
     const customNames = new Set(customStrategies.map((c) => c.name));
@@ -490,7 +507,7 @@ export default function App() {
   };
 
   const openSaveStrategyModal = () => {
-    setSaveStrategyNameInput('');
+    setSaveStrategyNameInput(aiGeneratedStrategyName || '');
     setSaveStrategyModalOpen(true);
   };
 
@@ -519,6 +536,31 @@ export default function App() {
     });
     setSelectedTemplate(name);
     setSaveStrategyModalOpen(false);
+    setAiGeneratedStrategyName('');
+  };
+
+  const generateAiStrategy = async () => {
+    setIsAiGeneratingStrategy(true);
+    try {
+      const response = await axios.post(
+        apiUrl('/api/generate_ai_strategy'),
+        {},
+        { timeout: 120_000 },
+      );
+      const data = response.data;
+      if (!data?.success) {
+        showApiError({ response: { data } }, 'AI Strategy');
+        return;
+      }
+      const cleaned = stripMarkdownCodeFences(data.code ?? '');
+      setStrategyCode(cleaned);
+      setSelectedTemplate('');
+      setAiGeneratedStrategyName(typeof data.class_name === 'string' ? data.class_name : '');
+    } catch (err) {
+      showApiError(err, 'AI Strategy');
+    } finally {
+      setIsAiGeneratingStrategy(false);
+    }
   };
 
   const getHeatmapColor = (val) => {
@@ -1159,7 +1201,10 @@ export default function App() {
                       const name = e.target.value;
                       setSelectedTemplate(name);
                       const tpl = strategyTemplates.find((t) => t.name === name);
-                      if (tpl) setStrategyCode(tpl.code);
+                      if (tpl) {
+                        setStrategyCode(tpl.code);
+                        setAiGeneratedStrategyName('');
+                      }
                     }}
                   >
                     <option value="">Custom / no template</option>
@@ -1187,10 +1232,32 @@ export default function App() {
                 >
                   Save strategy
                 </button>
+                <button
+                  type="button"
+                  onClick={generateAiStrategy}
+                  disabled={isAiGeneratingStrategy}
+                  style={{
+                    flex: '0 0 auto',
+                    padding: '10px 20px',
+                    fontWeight: 600,
+                    borderRadius: '8px',
+                    border: 'none',
+                    cursor: isAiGeneratingStrategy ? 'not-allowed' : 'pointer',
+                    opacity: isAiGeneratingStrategy ? 0.75 : 1,
+                    background: 'linear-gradient(135deg, var(--accent-indigo), #6366f1)',
+                    color: '#fff',
+                    boxShadow: '0 2px 12px rgba(99, 102, 241, 0.35)',
+                  }}
+                >
+                  Generate AI Strategy
+                </button>
               </div>
             </div>
             
-            <div className="editor-wrapper" style={{ flexGrow: 1, minHeight: '500px' }}>
+            <div
+              className="editor-wrapper"
+              style={{ flexGrow: 1, minHeight: '500px', position: 'relative' }}
+            >
               <Editor
                 height="100%"
                 defaultLanguage="python"
@@ -1198,11 +1265,34 @@ export default function App() {
                 value={strategyCode}
                 onChange={(val) => setStrategyCode(val)}
                 options={{
+                  readOnly: isAiGeneratingStrategy,
                   minimap: { enabled: false },
                   fontSize: 14,
-                  fontFamily: "'JetBrains Mono', 'Menlo', monospace"
+                  fontFamily: "'JetBrains Mono', 'Menlo', monospace",
                 }}
               />
+              {isAiGeneratingStrategy && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '16px',
+                    background: 'rgba(15, 23, 42, 0.72)',
+                    backdropFilter: 'blur(4px)',
+                    borderRadius: 'inherit',
+                    zIndex: 5,
+                  }}
+                >
+                  <div className="loader" />
+                  <span style={{ color: '#e2e8f0', fontWeight: 600 }}>Generating strategy…</span>
+                </div>
+              )}
             </div>
           </div>
         )}

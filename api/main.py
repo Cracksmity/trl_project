@@ -135,6 +135,7 @@ def _strategy_display_name(raw_name: str) -> str:
 
 
 from core.comparison_payload import build_comparison_payload
+from core.dataset_preview import build_dataset_preview_payload, normalize_raw_csv_before_datahandler
 from core.data_handler import DataHandler
 from core.ingestion import IngestionPipeline
 from core.engine import BacktestEngine
@@ -704,6 +705,70 @@ def list_cache_files():
     return JSONResponse(content={"caches": cache_files})
 
 
+@app.post("/api/dataset-preview")
+async def dataset_preview(
+    ticker: str = Form(""),
+    cache_file: str = Form(""),
+    file: UploadFile = File(None),
+):
+    """
+    Return min/max calendar dates (UTC) and a downsampled timestamp/close series for UI bounds + chart.
+    Does not create dummy data; requires an explicit upload, cache parquet, or ticker-based cache path.
+    """
+    try:
+        ticker_arg = (ticker or "").strip()
+        filepath: Optional[str] = None
+
+        if file is not None and file.filename:
+            file.file.seek(0)
+            raw_df = pd.read_csv(file.file)
+            original_name = os.path.basename(file.filename)
+            payload = build_dataset_preview_payload(
+                raw_csv_df=raw_df,
+                source_name=original_name,
+                ticker=ticker_arg,
+            )
+            return JSONResponse(content=_sanitize_for_json(payload))
+
+        cache_dir = os.path.join("data", "db", "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        selected_cache = os.path.basename(cache_file.strip()) if cache_file else ""
+        if selected_cache:
+            cache_path = os.path.join(cache_dir, selected_cache)
+            if not os.path.exists(cache_path):
+                raise ValueError(f"Selected cache file not found: {selected_cache}")
+            filepath = cache_path
+        elif ticker_arg:
+            ticker_cache = os.path.join(cache_dir, f"{ticker_arg.upper()}_latest.parquet")
+            unknown_cache = os.path.join(cache_dir, "UNKNOWN_latest.parquet")
+            if os.path.exists(ticker_cache):
+                filepath = ticker_cache
+            elif os.path.exists(unknown_cache):
+                filepath = unknown_cache
+
+        if not filepath or not os.path.exists(filepath):
+            raise ValueError(
+                "Provide a CSV upload, a cache_file name under data/db/cache, or a ticker with a matching *_latest.parquet cache."
+            )
+
+        payload = build_dataset_preview_payload(filepath=filepath)
+        return JSONResponse(content=_sanitize_for_json(payload))
+    except ValueError as e:
+        msg = _format_data_timestamp_error(e)
+        return JSONResponse(
+            status_code=400,
+            content=_sanitize_for_json({"success": False, "error": msg}),
+        )
+    except Exception as e:
+        logger.exception("dataset_preview failed: %s", e)
+        return JSONResponse(
+            status_code=400,
+            content=_sanitize_for_json(
+                {"success": False, "error": _format_data_timestamp_error(e)}
+            ),
+        )
+
+
 @app.post("/api/backtest")
 async def run_backtest(
     strategy_code: str = Form(""),
@@ -750,19 +815,9 @@ async def run_backtest(
         if file is not None and file.filename:
             file.file.seek(0)
             raw_df = pd.read_csv(file.file)
-            raw_df.columns = [str(c).replace("\ufeff", "").strip() for c in raw_df.columns]
+            raw_df = normalize_raw_csv_before_datahandler(raw_df)
             original_name = os.path.basename(file.filename)
             filepath = os.path.join("data", original_name)
-
-            # Kaggle-compatible datetime normalization: "Open time" -> datetime index -> timestamp.
-            if "Open time" in raw_df.columns or "open_time" in raw_df.columns:
-                src_col = "Open time" if "Open time" in raw_df.columns else "open_time"
-                dt_series = pd.to_datetime(raw_df[src_col], errors="coerce", utc=True).dt.floor("s")
-                raw_df["datetime"] = dt_series
-                raw_df = raw_df.drop(columns=[src_col])
-                raw_df = raw_df.set_index("datetime", drop=False)
-                if "timestamp" not in raw_df.columns:
-                    raw_df["timestamp"] = raw_df["datetime"]
 
             label_ticker = ticker_arg.upper() if ticker_arg else _infer_ticker_from_filename(original_name)
             dh.load_dataframe(raw_df, source_name=original_name, ticker=label_ticker)
@@ -821,14 +876,13 @@ async def run_backtest(
                 end_date or "NONE",
                 filtered_rows,
             )
-            print(f"Velas a procesar: {filtered_rows}")
             if filtered_rows == 0:
                 raise ValueError("No data found in selected date range.")
             min_required_bars = max(int(long_window), 50)
             if filtered_rows < min_required_bars:
                 raise ValueError(
-                    f"Rango de fechas demasiado corto: {filtered_rows} velas disponibles, "
-                    f"se requieren al menos {min_required_bars} para los indicadores."
+                    f"Date range too short: {filtered_rows} candles available, "
+                    f"at least {min_required_bars} required for the selected indicators."
                 )
             dh.data = data_slice.sort_values('timestamp').reset_index(drop=True).set_index('timestamp', drop=False)
             dh.cleaned_rows = len(dh.data)
@@ -933,7 +987,6 @@ async def run_backtest(
             backtest_data = dh.data.copy()
             mode_label = "Simple Backtest"
 
-        print(f"Modo de ejecución: {mode_label}, Filas a procesar: {len(backtest_data)}")
         logger.info("[Backtest] Execution mode=%s rows_to_process=%s", mode_label, len(backtest_data))
             
         # 5. Out of Sample Run

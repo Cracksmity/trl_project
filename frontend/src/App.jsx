@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import Editor from '@monaco-editor/react';
 import { 
   LineChart, Line, ScatterChart, Scatter, XAxis, YAxis, ZAxis, 
@@ -8,7 +8,7 @@ import {
 import axios from 'axios';
 import { Activity, Code, Settings, BarChart2, PieChart, Database, GitCompare } from 'lucide-react';
 
-/** Vacío en desarrollo: Vite reenvía `/api` al backend (vite.config.js). En build sin proxy, define VITE_API_URL. */
+/** Empty in dev: Vite proxies `/api` to the backend (see vite.config.js). For production builds without a proxy, set VITE_API_URL. */
 const API_BASE = import.meta.env.VITE_API_URL ?? '';
 const apiUrl = (path) => `${API_BASE}${path}`;
 
@@ -60,6 +60,31 @@ const formatTooltipTimestamp = (value) => {
   const pad = (n) => String(n).padStart(2, '0');
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 };
+
+function clampDateToBounds(value, minD, maxD) {
+  if (!minD || !maxD || !value) return value;
+  if (value < minD) return minD;
+  if (value > maxD) return maxD;
+  return value;
+}
+
+function reconcileBacktestDates(start, end, minD, maxD) {
+  let s = start;
+  let e = end;
+  if (minD && maxD) {
+    if (s) s = clampDateToBounds(s, minD, maxD);
+    if (e) e = clampDateToBounds(e, minD, maxD);
+    if (s && e && s > e) e = s;
+  }
+  return { start: s, end: e };
+}
+
+function formatFileSize(bytes) {
+  if (bytes == null || !Number.isFinite(bytes)) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const DEFAULT_STRATEGY = `class CustomStrategy(Strategy):
     def __init__(self, short_window=50, long_window=200):
@@ -153,8 +178,16 @@ const FALLBACK_TEMPLATES = [
 ` }
 ];
 
+const PIPELINE_STEPS = [
+  { label: 'Data', tab: 'ingestion' },
+  { label: 'Strategy', tab: 'strategy' },
+  { label: 'Config', tab: 'backtest' },
+  { label: 'Execute', tab: 'backtest' },
+  { label: 'Results', tab: 'dashboard' },
+];
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState('dashboard');
+  const [activeTab, setActiveTab] = useState('backtest');
   
   // Strategy State
   const [strategyCode, setStrategyCode] = useState(DEFAULT_STRATEGY);
@@ -181,6 +214,15 @@ export default function App() {
   const [selectedCacheFile, setSelectedCacheFile] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const backtestDatesRef = useRef({ start: '', end: '' });
+  backtestDatesRef.current = { start: startDate, end: endDate };
+
+  const [datasetDateBounds, setDatasetDateBounds] = useState({ min: '', max: '' });
+  const [datasetPreviewSeries, setDatasetPreviewSeries] = useState([]);
+  const [datasetPreviewRowCount, setDatasetPreviewRowCount] = useState(null);
+  const [datasetPreviewLoading, setDatasetPreviewLoading] = useState(false);
+  const [datasetPreviewError, setDatasetPreviewError] = useState(null);
+
   const [commissionRate, setCommissionRate] = useState(0.001);
   const [slippagePct, setSlippagePct] = useState(0.0005);
   
@@ -209,7 +251,7 @@ export default function App() {
   // Ingestion State
   const [ingestSourceType, setIngestSourceType] = useState('LOCAL_CSV');
   const [ingestUri, setIngestUri] = useState('');
-  const [ingestTicker, setIngestTicker] = useState('UNKNOWN');
+  const [ingestTicker, setIngestTicker] = useState('');
   const [ingestMaxCloseJumpPct, setIngestMaxCloseJumpPct] = useState(1);
   const [ingestUseCache, setIngestUseCache] = useState(true);
   const [ingestStrictTimestamps, setIngestStrictTimestamps] = useState(false);
@@ -230,9 +272,15 @@ export default function App() {
   const [execFromDate, setExecFromDate] = useState('');
   const [execToDate, setExecToDate] = useState('');
 
+  const [sidebarRecentRuns, setSidebarRecentRuns] = useState([]);
+  const [analyticsPanel, setAnalyticsPanel] = useState('scatter');
+
+  const ingestFileRef = useRef(null);
+  const backtestCsvRef = useRef(null);
+
   const showApiError = (err, title = 'Error') => {
     setErrorTitle(title);
-    let msg = err?.message ?? 'Error desconocido';
+    let msg = err?.message ?? 'Unknown error';
     const data = err?.response?.data;
     if (data && typeof data === 'object') {
       if (data.error != null) msg = String(data.error);
@@ -242,7 +290,7 @@ export default function App() {
     }
     if (!err?.response && (err?.code === 'ERR_NETWORK' || msg === 'Network Error')) {
       msg =
-        'No hubo respuesta del servidor. Comprueba que la API esté en marcha (por ejemplo uvicorn en http://127.0.0.1:8000). Con CSV grandes el backtest puede tardar varios minutos: revisa la consola del backend. En desarrollo, usa `npm run dev` y el proxy de Vite hacia `/api`.';
+        'No response from the server. Check that the API is running (e.g. uvicorn on http://127.0.0.1:8000). Large CSV backtests may take several minutes — check the backend console. In development, use `npm run dev` and the Vite proxy to `/api`.';
     }
     setError(msg);
   };
@@ -307,6 +355,23 @@ export default function App() {
     }
   };
 
+  const fetchSidebarRecents = async () => {
+    try {
+      const res = await axios.get(apiUrl('/api/executions'));
+      if (Array.isArray(res.data)) setSidebarRecentRuns(res.data.slice(0, 5));
+    } catch {
+      /* non-blocking */
+    }
+  };
+
+  useEffect(() => {
+    fetchSidebarRecents();
+  }, []);
+
+  useEffect(() => {
+    if (results?.backtest_id) fetchSidebarRecents();
+  }, [results?.backtest_id]);
+
   const loadExecutionToDashboard = async (id) => {
     setError(null);
     setErrorTitle('Error');
@@ -316,11 +381,11 @@ export default function App() {
         setResults(res.data);
         setActiveTab('dashboard');
       } else {
-        setErrorTitle('Ejecución');
-        setError(res.data?.error || 'No se pudo cargar la ejecución.');
+        setErrorTitle('Execution');
+        setError(res.data?.error || 'Could not load that execution.');
       }
     } catch (err) {
-      showApiError(err, 'Ejecución');
+      showApiError(err, 'Execution');
     }
   };
 
@@ -332,6 +397,16 @@ export default function App() {
       win_rate: Number(ex.metrics?.win_rate ?? 0),
     }));
   }, [comparisonData]);
+
+  const datasetPreviewChartData = useMemo(() => {
+    if (!Array.isArray(datasetPreviewSeries) || datasetPreviewSeries.length === 0) return [];
+    return datasetPreviewSeries
+      .map((p) => ({
+        ts: p.timestamp,
+        close: typeof p.close === 'number' ? p.close : Number(p.close),
+      }))
+      .filter((row) => row.ts != null && Number.isFinite(row.close));
+  }, [datasetPreviewSeries]);
 
   const fetchCacheOptions = async () => {
     try {
@@ -347,6 +422,78 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    let cancelled = false;
+
+    const clearDatasetPreview = () => {
+      setDatasetDateBounds({ min: '', max: '' });
+      setDatasetPreviewSeries([]);
+      setDatasetPreviewRowCount(null);
+      setDatasetPreviewError(null);
+      setDatasetPreviewLoading(false);
+    };
+
+    const run = async () => {
+      if (!file && !selectedCacheFile) {
+        clearDatasetPreview();
+        return;
+      }
+
+      setDatasetPreviewLoading(true);
+      setDatasetPreviewError(null);
+
+      try {
+        const fd = new FormData();
+        if (file) fd.append('file', file);
+        else fd.append('cache_file', selectedCacheFile);
+
+        const res = await axios.post(apiUrl('/api/dataset-preview'), fd, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+
+        if (cancelled) return;
+
+        const d = res.data;
+        if (!d?.success) {
+          clearDatasetPreview();
+          setDatasetPreviewError(d?.error ? String(d.error) : 'Could not load the dataset preview.');
+          return;
+        }
+
+        const minD = String(d.min_date || '');
+        const maxD = String(d.max_date || '');
+        setDatasetDateBounds({ min: minD, max: maxD });
+        setDatasetPreviewSeries(Array.isArray(d.preview) ? d.preview : []);
+        setDatasetPreviewRowCount(typeof d.row_count === 'number' ? d.row_count : null);
+
+        const { start: rStart, end: rEnd } = reconcileBacktestDates(
+          backtestDatesRef.current.start,
+          backtestDatesRef.current.end,
+          minD,
+          maxD,
+        );
+        setStartDate(rStart);
+        setEndDate(rEnd);
+      } catch (err) {
+        if (cancelled) return;
+        clearDatasetPreview();
+        const data = err?.response?.data;
+        const msg =
+          data && typeof data === 'object' && data.error != null
+            ? String(data.error)
+            : err?.message || 'Could not read the dataset.';
+        setDatasetPreviewError(msg);
+      } finally {
+        if (!cancelled) setDatasetPreviewLoading(false);
+      }
+    };
+
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [file, selectedCacheFile]);
+
   const runComparison = async () => {
     if (selectedRuns.length < 2) return;
     setIsComparing(true);
@@ -356,7 +503,7 @@ export default function App() {
       const res = await axios.post(apiUrl('/api/compare'), { execution_ids: selectedRuns });
       setComparisonData(res.data);
     } catch (err) {
-      showApiError(err, 'Comparación');
+      showApiError(err, 'Comparison');
     } finally {
       setIsComparing(false);
     }
@@ -458,7 +605,7 @@ export default function App() {
         setActiveTab('dashboard');
       } else {
         setErrorTitle('Backtest');
-        setError(response.data.error || 'El motor devolvió un fallo.');
+        setError(response.data.error || 'The backtest engine returned an error.');
       }
     } catch (err) {
       showApiError(err, 'Backtest');
@@ -474,6 +621,11 @@ export default function App() {
   };
 
   const runIngestion = async () => {
+    if (!ingestTicker.trim()) {
+      setErrorTitle('Data ingestion');
+      setError('Please enter a ticker symbol.');
+      return;
+    }
     setIsIngesting(true);
     setError(null);
     setErrorTitle('Error');
@@ -495,12 +647,13 @@ export default function App() {
       const response = await axios.post(apiUrl('/api/ingest'), formData, { timeout: 300_000 });
       if (response.data.status === 'SUCCESS') {
         setIngestResult(response.data);
+        fetchSidebarRecents();
       } else {
-        setErrorTitle('Ingestión de datos');
-        setError(response.data.message || 'La ingesta falló.');
+        setErrorTitle('Data ingestion');
+        setError(response.data.message || 'Ingestion failed.');
       }
     } catch (err) {
-      showApiError(err, 'Ingestión de datos');
+      showApiError(err, 'Data ingestion');
     } finally {
       setIsIngesting(false);
     }
@@ -571,16 +724,50 @@ export default function App() {
   };
 
   // Dummy portfolio line calculation based on weights & monte_carlo step 1 path_0 for demo shapes
-  const portfolioSimData = analyticsData?.monte_carlo.map(pt => {
-    let combined = 0;
-    Object.keys(portfolioWeights).forEach((strat, i) => {
-      // Just visually combine Paths 0 to 4 weighted for the demo
-      combined += (pt[`path_${i}`] || 10000) * (portfolioWeights[strat] / 100);
-    });
-    return { step: pt.step, portfolioEquity: combined };
-  });
+  const portfolioSimData =
+    analyticsData?.monte_carlo?.map((pt) => {
+      let combined = 0;
+      Object.keys(portfolioWeights).forEach((strat, i) => {
+        combined += (pt[`path_${i}`] || 10000) * (portfolioWeights[strat] / 100);
+      });
+      return { step: pt.step, portfolioEquity: combined };
+    }) ?? [];
 
   const brandLogoSrc = `${import.meta.env.BASE_URL}trl-lab-logo.png`;
+
+  const pipelineStepIndex = useMemo(() => {
+    if (activeTab === 'ingestion') return 0;
+    if (activeTab === 'strategy') return 1;
+    if (activeTab === 'backtest') return 3;
+    if (activeTab === 'dashboard' && results) return 4;
+    if (activeTab === 'analytics' || activeTab === 'compare') return 4;
+    return 0;
+  }, [activeTab, results]);
+
+  const backtestFieldErrors = useMemo(() => {
+    const c = Number(capital);
+    const com = Number(commissionRate);
+    const slip = Number(slippagePct);
+    const tr = Number(trainRatio);
+    return {
+      capital: !Number.isFinite(c) || c <= 0,
+      commission: !Number.isFinite(com) || com < 0 || com > 0.2,
+      slippage: !Number.isFinite(slip) || slip < 0 || slip > 0.5,
+      train: isOptimizationExecutionMode(mode) && (!Number.isFinite(tr) || tr < 0.1 || tr > 0.9),
+    };
+  }, [capital, commissionRate, slippagePct, trainRatio, mode]);
+
+  const backtestFormInvalid = useMemo(
+    () => Object.values(backtestFieldErrors).some(Boolean),
+    [backtestFieldErrors],
+  );
+
+  const pickCsvFile = (f) => {
+    if (!f) return false;
+    const name = (f.name || '').toLowerCase();
+    if (f.type === 'text/csv' || name.endsWith('.csv')) return true;
+    return false;
+  };
 
   return (
     <div className="app-layout">
@@ -596,6 +783,22 @@ export default function App() {
           <span className="site-header__wordmark">TRADING RESEARCH LAB</span>
         </div>
       </header>
+
+      <nav className="pipeline-strip" aria-label="Research workflow">
+        {PIPELINE_STEPS.map((step, i) => (
+          <React.Fragment key={`${step.label}-${i}`}>
+            {i > 0 && <span className="pipeline-strip__sep" aria-hidden="true" />}
+            <button
+              type="button"
+              className={`pipeline-step${i === pipelineStepIndex ? ' pipeline-step--current' : ''}${i < pipelineStepIndex ? ' pipeline-step--past' : ''}`}
+              onClick={() => handleTabChange(step.tab)}
+            >
+              <span className="pipeline-step__idx">{i + 1}</span>
+              {step.label}
+            </button>
+          </React.Fragment>
+        ))}
+      </nav>
 
       <div className="app-container">
       <aside className="sidebar">
@@ -659,6 +862,39 @@ export default function App() {
             <GitCompare size={18} /> Compare Runs
           </div>
         </nav>
+
+        {sidebarRecentRuns.length > 0 && (
+          <div className="sidebar-recents" style={{ marginTop: '28px' }}>
+            <p
+              style={{
+                fontSize: '0.6875rem',
+                fontWeight: 600,
+                letterSpacing: '0.12em',
+                textTransform: 'uppercase',
+                color: 'var(--text-secondary)',
+                marginBottom: '10px',
+              }}
+            >
+              Recent runs
+            </p>
+            <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {sidebarRecentRuns.map((run) => (
+                <li key={run.id}>
+                  <button
+                    type="button"
+                    className="sidebar-recents__btn"
+                    onClick={() => loadExecutionToDashboard(run.id)}
+                  >
+                    <span style={{ color: 'var(--accent-indigo)' }}>#{run.id}</span>
+                    {run.strategy_name ? (
+                      <span style={{ color: 'var(--text-secondary)', fontWeight: 400 }}> {run.strategy_name}</span>
+                    ) : null}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </aside>
 
       <main className="main-content">
@@ -687,7 +923,64 @@ export default function App() {
               {ingestSourceType === 'LOCAL_CSV' ? (
                 <div className="input-group">
                   <label>Select File</label>
-                  <input type="file" accept=".csv" onChange={(e) => setIngestFile(e.target.files[0])} style={{ padding: '8px' }} />
+                  <input
+                    ref={ingestFileRef}
+                    type="file"
+                    accept=".csv"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f && pickCsvFile(f)) setIngestFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    className={`file-dropzone${ingestFile ? ' has-file' : ''}`}
+                    onClick={() => ingestFileRef.current?.click()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        ingestFileRef.current?.click();
+                      }
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const f = e.dataTransfer.files?.[0];
+                      if (f && pickCsvFile(f)) setIngestFile(f);
+                    }}
+                  >
+                    {ingestFile ? (
+                      <>
+                        <span className="file-dropzone__filename">{ingestFile.name}</span>
+                        <span className="file-dropzone__label">{formatFileSize(ingestFile.size)}</span>
+                        <button
+                          type="button"
+                          className="file-dropzone__remove"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setIngestFile(null);
+                            if (ingestFileRef.current) ingestFileRef.current.value = '';
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="file-dropzone__label">Drag and drop a CSV here, or click to browse</span>
+                        <span className="file-dropzone__label" style={{ fontSize: 'var(--text-xs)' }}>
+                          .csv only
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div className="input-group">
@@ -769,7 +1062,7 @@ export default function App() {
                   <input type="text" placeholder="Strategy name contains…" value={execStrategyFilter} onChange={(e) => setExecStrategyFilter(e.target.value)} style={{ padding: '8px' }} />
                   <input type="date" value={execFromDate} onChange={(e) => setExecFromDate(e.target.value)} style={{ padding: '8px' }} />
                   <input type="date" value={execToDate} onChange={(e) => setExecToDate(e.target.value)} style={{ padding: '8px' }} />
-                  <button type="button" onClick={fetchHistoricalRuns} style={{ padding: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-glass)', borderRadius: '4px', cursor: 'pointer' }}>
+                  <button type="button" className="btn-secondary" onClick={fetchHistoricalRuns} style={{ padding: '8px', borderRadius: '4px', cursor: 'pointer' }}>
                     Apply filters
                   </button>
                 </div>
@@ -790,7 +1083,7 @@ export default function App() {
                       )}
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{new Date(run.run_date).toLocaleString()}</div>
                       <div style={{ fontSize: '0.75rem', color: 'var(--accent-green)' }}>Return: {run.total_return}% | Sharpe: {run.sharpe_ratio}</div>
-                      <button type="button" onClick={() => loadExecutionToDashboard(run.id)} style={{ marginTop: '6px', fontSize: '11px', padding: '4px 8px', cursor: 'pointer', borderRadius: '4px', border: '1px solid var(--accent-indigo)', background: 'transparent', color: 'var(--accent-indigo)' }}>
+                      <button type="button" className="btn-outline" onClick={() => loadExecutionToDashboard(run.id)} style={{ marginTop: '6px', cursor: 'pointer' }}>
                         Open in dashboard
                       </button>
                     </div>
@@ -806,14 +1099,22 @@ export default function App() {
                 </button>
               </div>
               
-              <div style={{ flex: 1 }}>
+              <div style={{ flex: 1, minHeight: '320px' }}>
+                {!comparisonData && (
+                  <div className="glass-panel compare-empty" style={{ height: '100%', minHeight: '280px' }}>
+                    <h3 style={{ marginTop: 0 }}>Comparison workspace</h3>
+                    <p style={{ color: 'var(--text-secondary)', marginBottom: 0, lineHeight: 1.55 }}>
+                      Select two or more runs in the list, then click <strong>Compare Selected</strong> to see deltas and overlaid equity curves here.
+                    </p>
+                  </div>
+                )}
                 {comparisonData && (
                   <div className="animate-fade-in">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '8px' }}>
                       <h2 style={{ margin: 0 }}>Comparison Results</h2>
                       <div style={{ display: 'flex', gap: '8px' }}>
-                        <button onClick={exportComparison} style={{ background: 'var(--accent-purple)' }}>Export CSV</button>
-                        <button onClick={exportComparisonXlsx} style={{ background: 'var(--accent-green)' }}>Export Excel</button>
+                        <button type="button" className="btn-export-purple" onClick={exportComparison}>Export CSV</button>
+                        <button type="button" className="btn-export-green" onClick={exportComparisonXlsx}>Export Excel</button>
                       </div>
                     </div>
                     
@@ -924,118 +1225,143 @@ export default function App() {
               <div style={{ textAlign: 'center', padding: '64px' }}><div className="loader" style={{margin: 'auto'}}></div><p>Aggregating Metrics...</p></div>
             ) : (
               <>
-                <div className="analytics-row">
-                  {/* 1. Risk vs Return Scatter Plot */}
-                  <div className="glass-panel">
-                    <h3>Risk vs Return Quadrant</h3>
-                    <p style={{fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px'}}>Max Drawdown vs Annualized Return</p>
-                    <div style={{ height: 300, width: '100%' }}>
-                      <ResponsiveContainer>
-                        <ScatterChart margin={{ top: 20, right: 20, bottom: 20, left: 0 }}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-                          <XAxis type="number" dataKey="risk" name="Max Drawdown (%)" stroke="var(--text-secondary)" tick={{fontSize: 12}} />
-                          <YAxis type="number" dataKey="return" name="Annual Return (%)" stroke="var(--text-secondary)" tick={{fontSize: 12}} />
-                          <ZAxis type="number" dataKey="sharpe" range={[50, 400]} name="Sharpe Ratio" />
-                          <Tooltip 
-                            cursor={{ strokeDasharray: '3 3' }}
-                            contentStyle={{ backgroundColor: 'var(--bg-secondary)', border: '1px solid var(--border-glass)', borderRadius: '8px' }}
-                            formatter={(value, name) => [value, name]}
-                          />
-                          <Scatter name="Strategies" data={analyticsData.scatter} fill="var(--accent-indigo)" />
-                        </ScatterChart>
-                      </ResponsiveContainer>
-                    </div>
-                  </div>
-
-                  {/* 2. Correlation Matrix Heatmap */}
-                  <div className="glass-panel" style={{ overflowX: 'auto' }}>
-                    <h3>Correlation Matrix</h3>
-                    <p style={{fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px'}}>Pearson correlations between strategies.</p>
-                    <div className="heatmap-grid">
-                      {analyticsData.portfolio_strategies.map((rowName, i) => (
-                        <div key={rowName} className="heatmap-row">
-                          <div className="heatmap-label">{rowName}</div>
-                          {analyticsData.portfolio_strategies.map((colName, j) => {
-                            const cell = analyticsData.correlation.find(c => c.x === rowName && c.y === colName);
-                            return (
-                              <div 
-                                key={`${rowName}-${colName}`} 
-                                className="heatmap-cell"
-                                style={{ backgroundColor: getHeatmapColor(cell?.value || 0) }}
-                                title={`${rowName} vs ${colName}: ${cell?.value}`}
-                              >
-                                {cell?.value}
-                              </div>
-                            )
-                          })}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                <div className="analytics-subtabs" role="tablist" aria-label="Analytics views">
+                  {[
+                    { id: 'scatter', label: 'Risk vs return' },
+                    { id: 'correlation', label: 'Correlations' },
+                    { id: 'portfolio', label: 'Portfolio' },
+                    { id: 'monte', label: 'Monte Carlo' },
+                  ].map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={analyticsPanel === t.id}
+                      className={`analytics-subtab${analyticsPanel === t.id ? ' analytics-subtab--active' : ''}`}
+                      onClick={() => setAnalyticsPanel(t.id)}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
                 </div>
 
-                <div className="analytics-row">
-                  {/* 3. Portfolio Simulator */}
-                  <div className="glass-panel">
-                    <h3>Portfolio Simulator</h3>
-                    <p style={{fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px'}}>Select strategies and assign capital weights.</p>
-                    
-                    <div style={{ display: 'flex', gap: '16px' }}>
-                      <div style={{ minWidth: '150px' }}>
-                        {analyticsData.portfolio_strategies.map(strat => (
-                          <div key={strat} style={{ marginBottom: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <span style={{ fontSize: '0.875rem' }}>{strat}</span>
-                            <input 
-                              type="number" 
-                              style={{ width: '60px', padding: '4px' }} 
-                              value={portfolioWeights[strat]} 
-                              onChange={(e) => setPortfolioWeights({...portfolioWeights, [strat]: Number(e.target.value)})} 
+                {analyticsPanel === 'scatter' && (
+                  <div className="analytics-row">
+                    <div className="glass-panel" style={{ flex: 1 }}>
+                      <h3>Risk vs Return Quadrant</h3>
+                      <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>Max Drawdown vs Annualized Return</p>
+                      <div style={{ height: 320, width: '100%' }}>
+                        <ResponsiveContainer>
+                          <ScatterChart margin={{ top: 20, right: 20, bottom: 20, left: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
+                            <XAxis type="number" dataKey="risk" name="Max Drawdown (%)" stroke="var(--text-secondary)" tick={{ fontSize: 12 }} />
+                            <YAxis type="number" dataKey="return" name="Annual Return (%)" stroke="var(--text-secondary)" tick={{ fontSize: 12 }} />
+                            <ZAxis type="number" dataKey="sharpe" range={[50, 400]} name="Sharpe Ratio" />
+                            <Tooltip
+                              cursor={{ strokeDasharray: '3 3' }}
+                              contentStyle={{ backgroundColor: 'var(--bg-secondary)', border: '1px solid var(--border-glass)', borderRadius: '8px' }}
+                              formatter={(value, name) => [value, name]}
                             />
+                            <Scatter name="Strategies" data={analyticsData.scatter} fill="var(--accent-indigo)" />
+                          </ScatterChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {analyticsPanel === 'correlation' && (
+                  <div className="analytics-row">
+                    <div className="glass-panel" style={{ flex: 1, overflowX: 'auto' }}>
+                      <h3>Correlation Matrix</h3>
+                      <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>Pearson correlations between strategies.</p>
+                      <div className="heatmap-grid">
+                        {analyticsData.portfolio_strategies.map((rowName) => (
+                          <div key={rowName} className="heatmap-row">
+                            <div className="heatmap-label">{rowName}</div>
+                            {analyticsData.portfolio_strategies.map((colName) => {
+                              const cell = analyticsData.correlation.find((c) => c.x === rowName && c.y === colName);
+                              return (
+                                <div
+                                  key={`${rowName}-${colName}`}
+                                  className="heatmap-cell"
+                                  style={{ backgroundColor: getHeatmapColor(cell?.value || 0) }}
+                                  title={`${rowName} vs ${colName}: ${cell?.value}`}
+                                >
+                                  {cell?.value}
+                                </div>
+                              );
+                            })}
                           </div>
                         ))}
                       </div>
-                      
-                      <div style={{ height: 250, width: '100%' }}>
+                    </div>
+                  </div>
+                )}
+
+                {analyticsPanel === 'portfolio' && (
+                  <div className="analytics-row">
+                    <div className="glass-panel" style={{ flex: 1 }}>
+                      <h3>Portfolio Simulator</h3>
+                      <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>Select strategies and assign capital weights.</p>
+                      <div style={{ display: 'flex', gap: '16px' }}>
+                        <div style={{ minWidth: '150px' }}>
+                          {analyticsData.portfolio_strategies.map((strat) => (
+                            <div key={strat} style={{ marginBottom: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span style={{ fontSize: '0.875rem' }}>{strat}</span>
+                              <input
+                                type="number"
+                                style={{ width: '60px', padding: '4px' }}
+                                value={portfolioWeights[strat]}
+                                onChange={(e) => setPortfolioWeights({ ...portfolioWeights, [strat]: Number(e.target.value) })}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                        <div style={{ height: 280, width: '100%' }}>
+                          <ResponsiveContainer>
+                            <LineChart data={portfolioSimData}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
+                              <XAxis dataKey="step" stroke="var(--text-secondary)" tick={false} />
+                              <YAxis stroke="var(--text-secondary)" domain={['auto', 'auto']} tick={{ fontSize: 12 }} />
+                              <Tooltip contentStyle={{ backgroundColor: 'var(--bg-secondary)', border: '1px solid var(--border-glass)' }} />
+                              <Line type="monotone" dataKey="portfolioEquity" stroke="var(--accent-green)" strokeWidth={3} dot={false} name="Aggregated Equity" />
+                            </LineChart>
+                          </ResponsiveContainer>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {analyticsPanel === 'monte' && (
+                  <div className="analytics-row">
+                    <div className="glass-panel" style={{ flex: 1 }}>
+                      <h3>Monte Carlo Simulations</h3>
+                      <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>20 paths. Shaded area maps 5th to 95th Percentile.</p>
+                      <div style={{ height: 320, width: '100%' }}>
                         <ResponsiveContainer>
-                          <LineChart data={portfolioSimData}>
+                          <LineChart data={analyticsData.monte_carlo}>
                             <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
                             <XAxis dataKey="step" stroke="var(--text-secondary)" tick={false} />
-                            <YAxis stroke="var(--text-secondary)" domain={['auto', 'auto']} tick={{fontSize: 12}} />
-                            <Tooltip contentStyle={{ backgroundColor: 'var(--bg-secondary)', border: '1px solid var(--border-glass)' }} />
-                            <Line type="monotone" dataKey="portfolioEquity" stroke="var(--accent-green)" strokeWidth={3} dot={false} name="Aggregated Equity"/>
+                            <YAxis stroke="var(--text-secondary)" domain={['auto', 'auto']} tick={{ fontSize: 12 }} />
+                            {Array.from({ length: 20 }).map((_, i) => (
+                              <Line
+                                key={i}
+                                type="monotone"
+                                dataKey={`path_${i}`}
+                                stroke={i === 0 ? 'var(--accent-purple)' : 'rgba(139, 92, 246, 0.15)'}
+                                strokeWidth={i === 0 ? 3 : 1}
+                                dot={false}
+                                isAnimationActive={false}
+                              />
+                            ))}
                           </LineChart>
                         </ResponsiveContainer>
                       </div>
                     </div>
                   </div>
-
-                  {/* 4. Monte Carlo Stress Test */}
-                  <div className="glass-panel">
-                    <h3>Monte Carlo Simulations</h3>
-                    <p style={{fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '16px'}}>20 paths. Shaded area maps 5th to 95th Percentile.</p>
-                    <div style={{ height: 250, width: '100%' }}>
-                      <ResponsiveContainer>
-                        <LineChart data={analyticsData.monte_carlo}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-                          <XAxis dataKey="step" stroke="var(--text-secondary)" tick={false} />
-                          <YAxis stroke="var(--text-secondary)" domain={['auto', 'auto']} tick={{fontSize: 12}} />
-                          {/* Render all 20 paths */}
-                          {Array.from({ length: 20 }).map((_, i) => (
-                            <Line 
-                              key={i} 
-                              type="monotone" 
-                              dataKey={`path_${i}`} 
-                              stroke={i === 0 ? "var(--accent-purple)" : "rgba(139, 92, 246, 0.15)"} 
-                              strokeWidth={i === 0 ? 3 : 1} 
-                              dot={false}
-                              isAnimationActive={false}
-                            />
-                          ))}
-                        </LineChart>
-                      </ResponsiveContainer>
-                    </div>
-                  </div>
-                </div>
+                )}
               </>
             )}
           </div>
@@ -1047,10 +1373,29 @@ export default function App() {
             <h1>Performance Dashboard</h1>
             
             {!results ? (
-              <div className="glass-panel" style={{ textAlign: 'center', padding: '64px' }}>
-                <BarChart2 size={48} color="var(--text-secondary)" style={{ marginBottom: '16px' }} />
-                <h3>No Data Available</h3>
-                <p style={{ color: 'var(--text-secondary)', marginTop: '8px' }}>Run a backtest in the Hub to view metrics.</p>
+              <div className="glass-panel" style={{ textAlign: 'center', padding: '48px' }}>
+                <BarChart2 size={40} color="var(--text-secondary)" style={{ marginBottom: '12px' }} />
+                <h3>Welcome to Trading Research Lab</h3>
+                <p style={{ color: 'var(--text-secondary)', marginTop: '8px', marginBottom: '32px' }}>
+                  Follow these steps to run your first backtest:
+                </p>
+                <div className="onboarding-grid">
+                  <div className="onboarding-card" onClick={() => handleTabChange('ingestion')}>
+                    <div className="onboarding-card__icon"><Database size={26} color="var(--accent-purple)" /></div>
+                    <div className="onboarding-card__title">1. Load Data</div>
+                    <div className="onboarding-card__desc">Upload a CSV or use a cached dataset</div>
+                  </div>
+                  <div className="onboarding-card" onClick={() => handleTabChange('strategy')}>
+                    <div className="onboarding-card__icon"><Code size={26} color="var(--accent-indigo)" /></div>
+                    <div className="onboarding-card__title">2. Design Strategy</div>
+                    <div className="onboarding-card__desc">Code your logic or pick a template</div>
+                  </div>
+                  <div className="onboarding-card" onClick={() => handleTabChange('backtest')}>
+                    <div className="onboarding-card__icon"><Settings size={26} color="var(--accent-green)" /></div>
+                    <div className="onboarding-card__title">3. Launch Backtest</div>
+                    <div className="onboarding-card__desc">Configure parameters and execute</div>
+                  </div>
+                </div>
               </div>
             ) : (
               <>
@@ -1063,7 +1408,7 @@ export default function App() {
                   )}
                 </div>
                 <div className="metrics-grid" style={{ marginBottom: '32px' }}>
-                  <div className="metric-card">
+                  <div className="metric-card metric-card--primary">
                     <span className="metric-label">Final Equity</span>
                     <span className="metric-value">${results.metrics?.['Final Equity']?.toFixed(2)}</span>
                   </div>
@@ -1094,7 +1439,7 @@ export default function App() {
                     <h3 style={{ marginBottom: results.series_truncated ? '8px' : '24px' }}>Equity Curve</h3>
                     {results.series_truncated && (
                       <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '16px', marginTop: 0 }}>
-                        La gráfica usa una muestra de puntos para reducir el tamaño de la respuesta; las métricas corresponden a la simulación completa.
+                        The chart uses a sampled subset of points to reduce payload size; metrics reflect the full simulation.
                       </p>
                     )}
                     <div style={{ width: '100%', height: 350 }}>
@@ -1305,15 +1650,70 @@ export default function App() {
             
             <div className="glass-panel" style={{ maxWidth: '600px' }}>
 
+              <details className="backtest-details" open>
+                <summary className="backtest-details__summary">
+                  <span className="form-section-title" style={{ marginTop: 0 }}>Data source</span>
+                </summary>
               <div className="input-group">
                 <label>Historical CSV Dataset</label>
-                <input 
-                  type="file" 
+                <input
+                  ref={backtestCsvRef}
+                  type="file"
                   accept=".csv"
-                  onChange={(e) => setFile(e.target.files[0])}
-                  style={{ padding: '8px' }}
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f && pickCsvFile(f)) setFile(f);
+                    e.target.value = '';
+                  }}
                 />
-                <span style={{ fontSize: '12px', color: 'var(--text-secondary)'}}>If empty, Engine falls back to dummy data.</span>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  className={`file-dropzone${file ? ' has-file' : ''}`}
+                  onClick={() => backtestCsvRef.current?.click()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      backtestCsvRef.current?.click();
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const f = e.dataTransfer.files?.[0];
+                    if (f && pickCsvFile(f)) setFile(f);
+                  }}
+                >
+                  {file ? (
+                    <>
+                      <span className="file-dropzone__filename">{file.name}</span>
+                      <span className="file-dropzone__label">{formatFileSize(file.size)}</span>
+                      <button
+                        type="button"
+                        className="file-dropzone__remove"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFile(null);
+                          if (backtestCsvRef.current) backtestCsvRef.current.value = '';
+                        }}
+                      >
+                        Remove
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span className="file-dropzone__label">Drag and drop a CSV here, or click to browse</span>
+                      <span className="file-dropzone__label" style={{ fontSize: 'var(--text-xs)' }}>
+                        If empty, the engine uses the cached dataset or dummy data. .csv only
+                      </span>
+                    </>
+                  )}
+                </div>
               </div>
 
               <div className="input-group">
@@ -1344,13 +1744,17 @@ export default function App() {
                   <input
                     type="date"
                     value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    style={{
-                      background: '#1e1e24',
-                      color: '#fff',
-                      border: 'none',
-                      colorScheme: 'dark',
+                    min={datasetDateBounds.min || undefined}
+                    max={datasetDateBounds.max || undefined}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      const { min, max } = datasetDateBounds;
+                      let next = v;
+                      if (min && max && v) next = clampDateToBounds(v, min, max);
+                      setStartDate(next);
+                      setEndDate((prevE) => (prevE && next && prevE < next ? next : prevE));
                     }}
+                    className="input-date-backtest"
                   />
                 </div>
                 <div className="input-group" style={{ flex: 1 }}>
@@ -1358,24 +1762,88 @@ export default function App() {
                   <input
                     type="date"
                     value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    style={{
-                      background: '#1e1e24',
-                      color: '#fff',
-                      border: 'none',
-                      colorScheme: 'dark',
+                    min={datasetDateBounds.min || undefined}
+                    max={datasetDateBounds.max || undefined}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      const { min, max } = datasetDateBounds;
+                      let next = v;
+                      if (min && max && v) next = clampDateToBounds(v, min, max);
+                      setEndDate(next);
+                      setStartDate((prevS) => (prevS && next && prevS > next ? next : prevS));
                     }}
+                    className="input-date-backtest"
                   />
                 </div>
               </div>
 
+              {datasetDateBounds.min && datasetDateBounds.max && (
+                <div className="date-range-badge">
+                  📅 Available range: <strong>{datasetDateBounds.min}</strong> → <strong>{datasetDateBounds.max}</strong>
+                  {datasetPreviewRowCount != null && <span className="badge-candles">({datasetPreviewRowCount} candles)</span>}
+                </div>
+              )}
+
+              {datasetPreviewLoading && (
+                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '8px' }}>
+                  Loading dataset bounds…
+                </p>
+              )}
+              {datasetPreviewError && !datasetPreviewLoading && (
+                <p style={{ fontSize: '13px', color: '#f87171', marginTop: '8px' }} role="alert">
+                  {datasetPreviewError}
+                </p>
+              )}
+              {!datasetPreviewLoading && !datasetPreviewError && datasetPreviewChartData.length > 0 && (
+                <div style={{ marginTop: '16px' }}>
+                  <label style={{ display: 'block', marginBottom: '8px', fontSize: '13px', color: 'var(--text-secondary)' }}>
+                    Close price preview (available history
+                    {datasetPreviewRowCount != null ? `, ${datasetPreviewRowCount} candles` : ''})
+                  </label>
+                  <div style={{ width: '100%', height: 200 }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={datasetPreviewChartData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#333" />
+                        <XAxis
+                          dataKey="ts"
+                          tick={{ fontSize: 10, fill: '#94a3b8' }}
+                          tickFormatter={(v) => formatTooltipTimestamp(v)}
+                          minTickGap={28}
+                        />
+                        <YAxis
+                          dataKey="close"
+                          domain={['auto', 'auto']}
+                          tick={{ fontSize: 10, fill: '#94a3b8' }}
+                          width={56}
+                        />
+                        <Tooltip
+                          labelFormatter={(v) => formatTooltipTimestamp(v)}
+                          formatter={(value) => [Number(value).toFixed(4), 'Close']}
+                          contentStyle={{ background: '#1e1e24', border: '1px solid #333' }}
+                        />
+                        <Line type="monotone" dataKey="close" stroke="#38bdf8" strokeWidth={1.2} dot={false} isAnimationActive={false} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              )}
+              </details>
+
+              <details className="backtest-details" open>
+                <summary className="backtest-details__summary">
+                  <span className="form-section-title">Capital & costs</span>
+                </summary>
               <div className="input-group">
                 <label>Initial Capital (USD)</label>
-                <input 
+                <input
                   type="number"
+                  className={backtestFieldErrors.capital ? 'input-invalid' : ''}
                   value={capital}
                   onChange={(e) => setCapital(parseFloat(e.target.value))}
                 />
+                {backtestFieldErrors.capital && (
+                  <p className="field-error-msg">Enter a positive number.</p>
+                )}
               </div>
               <div style={{ display: 'flex', gap: '16px' }}>
                 <div className="input-group" style={{ flex: 1 }}>
@@ -1384,9 +1852,13 @@ export default function App() {
                     type="number"
                     step="0.0001"
                     min="0"
+                    className={backtestFieldErrors.commission ? 'input-invalid' : ''}
                     value={commissionRate}
                     onChange={(e) => setCommissionRate(parseFloat(e.target.value))}
                   />
+                  {backtestFieldErrors.commission && (
+                    <p className="field-error-msg">Use 0–0.2 (fraction of trade).</p>
+                  )}
                 </div>
                 <div className="input-group" style={{ flex: 1 }}>
                   <label>Slippage (%)</label>
@@ -1394,13 +1866,22 @@ export default function App() {
                     type="number"
                     step="0.0001"
                     min="0"
+                    className={backtestFieldErrors.slippage ? 'input-invalid' : ''}
                     value={slippagePct}
                     onChange={(e) => setSlippagePct(parseFloat(e.target.value))}
                   />
+                  {backtestFieldErrors.slippage && (
+                    <p className="field-error-msg">Use 0–0.5 (as fraction, e.g. 0.0005).</p>
+                  )}
                 </div>
               </div>
+              </details>
 
-              <div className="input-group" style={{ marginTop: '24px' }}>
+              <details className="backtest-details" open>
+                <summary className="backtest-details__summary">
+                  <span className="form-section-title">Execution mode</span>
+                </summary>
+              <div className="input-group" style={{ marginTop: '0' }}>
                 <label>Execution Mode</label>
                 <select value={mode} onChange={(e) => setMode(e.target.value)}>
                   <option value="SIMPLE">Simple Backtest</option>
@@ -1416,14 +1897,22 @@ export default function App() {
                     step="0.05"
                     min="0.1"
                     max="0.9"
+                    className={backtestFieldErrors.train ? 'input-invalid' : ''}
                     value={trainRatio}
                     onChange={(e) => setTrainRatio(parseFloat(e.target.value))}
                   />
+                  {backtestFieldErrors.train && (
+                    <p className="field-error-msg">Use a value between 0.1 and 0.9.</p>
+                  )}
                 </div>
               )}
 
               {isOptimizationExecutionMode(mode) && (
-                <div className="glass-panel" style={{ marginTop: '16px', padding: '16px', background: 'var(--bg-secondary)' }}>
+                <details className="backtest-details" open>
+                  <summary className="backtest-details__summary">
+                    <span className="form-section-title">Optimization</span>
+                  </summary>
+                <div className="glass-panel" style={{ marginTop: '8px', padding: '16px', background: 'var(--bg-secondary)' }}>
                   <h4 style={{marginTop: 0, marginBottom: '16px'}}>Optimization Settings</h4>
                   
                   <div className="input-group" style={{ marginBottom: '12px' }}>
@@ -1450,17 +1939,17 @@ export default function App() {
                     <div className="input-group">
                       <label>Short min / max / step</label>
                       <div style={{ display: 'flex', gap: '6px' }}>
-                        <input type="number" value={optShortMin} onChange={(e) => setOptShortMin(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" value={optShortMax} onChange={(e) => setOptShortMax(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" min={1} value={optShortStep} onChange={(e) => setOptShortStep(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" placeholder="Min" aria-label="Short window minimum" value={optShortMin} onChange={(e) => setOptShortMin(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" placeholder="Max" aria-label="Short window maximum" value={optShortMax} onChange={(e) => setOptShortMax(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" placeholder="Step" aria-label="Short window step" min={1} value={optShortStep} onChange={(e) => setOptShortStep(Number(e.target.value))} style={{ width: '100%' }} />
                       </div>
                     </div>
                     <div className="input-group">
                       <label>Long min / max / step</label>
                       <div style={{ display: 'flex', gap: '6px' }}>
-                        <input type="number" value={optLongMin} onChange={(e) => setOptLongMin(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" value={optLongMax} onChange={(e) => setOptLongMax(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" min={1} value={optLongStep} onChange={(e) => setOptLongStep(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" placeholder="Min" aria-label="Long window minimum" value={optLongMin} onChange={(e) => setOptLongMin(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" placeholder="Max" aria-label="Long window maximum" value={optLongMax} onChange={(e) => setOptLongMax(Number(e.target.value))} style={{ width: '100%' }} />
+                        <input type="number" placeholder="Step" aria-label="Long window step" min={1} value={optLongStep} onChange={(e) => setOptLongStep(Number(e.target.value))} style={{ width: '100%' }} />
                       </div>
                     </div>
                   </div>
@@ -1503,26 +1992,36 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                </details>
               )}
 
               <div className="input-group" style={{ marginTop: '20px' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
-                  <input type="checkbox" checked={failOnIrregularIntervals} onChange={(e) => setFailOnIrregularIntervals(e.target.checked)} />
-                  Strict timestamp spacing (reject uneven bar intervals)
+                <label style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '10px', cursor: 'pointer' }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <input type="checkbox" checked={failOnIrregularIntervals} onChange={(e) => setFailOnIrregularIntervals(e.target.checked)} />
+                    Strict timestamp spacing (reject uneven bar intervals)
+                  </span>
+                  <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)', fontWeight: 400, lineHeight: 1.45, cursor: 'default' }}>
+                    When enabled, the engine aborts if bar timestamps are not evenly spaced; no rows are silently dropped. Turn off to allow irregular spacing.
+                  </span>
                 </label>
               </div>
+              </details>
 
-              <button 
-                onClick={runBacktest} 
-                disabled={isLoading}
-                style={{ marginTop: '32px', width: '100%' }}
-              >
-                {isLoading ? (
-                  <><div className="loader"></div> Processing Pipeline...</>
-                ) : (
-                  'Launch Backtest Engine 🚀'
-                )}
-              </button>
+              <div className="backtest-form__footer">
+                <button
+                  type="button"
+                  onClick={runBacktest}
+                  disabled={isLoading || backtestFormInvalid}
+                  style={{ width: '100%' }}
+                >
+                  {isLoading ? (
+                    <><div className="loader"></div> Processing Pipeline...</>
+                  ) : (
+                    'Launch Backtest Engine 🚀'
+                  )}
+                </button>
+              </div>
               
             </div>
           </div>
@@ -1581,22 +2080,10 @@ export default function App() {
               />
             </div>
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '20px' }}>
-              <button type="button" onClick={() => setSaveStrategyModalOpen(false)}>
+              <button type="button" className="btn-secondary" onClick={() => setSaveStrategyModalOpen(false)}>
                 Cancel
               </button>
-              <button
-                type="button"
-                onClick={confirmSaveStrategy}
-                style={{
-                  padding: '10px 18px',
-                  fontWeight: 600,
-                  border: 'none',
-                  borderRadius: '8px',
-                  cursor: 'pointer',
-                  background: 'linear-gradient(135deg, var(--accent-indigo), #6366f1)',
-                  color: '#fff',
-                }}
-              >
+              <button type="button" className="btn-primary btn-primary--compact" onClick={confirmSaveStrategy}>
                 Save
               </button>
             </div>

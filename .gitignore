@@ -4,3 +4,35 @@
 /TRL_UC3.pdf
 /TRL_UC4.pdf
 /TRL_UC5.pdf
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+.coverage.*
+.hypothesis/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Local env / secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Upload scratch (runtime); keep directory with .gitkeep
+data/db/temp/*
+!data/db/temp/.gitkeep

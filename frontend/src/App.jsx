@@ -285,6 +285,8 @@ export default function App() {
     if (data && typeof data === 'object') {
       if (data.error != null) msg = String(data.error);
       else if (data.message != null) msg = String(data.message);
+      else if (data.detail != null)
+        msg = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
     } else if (typeof data === 'string') {
       msg = data;
     }
@@ -535,6 +537,17 @@ export default function App() {
       document.body.appendChild(link);
       link.click();
     } catch (err) {
+      const raw = err?.response?.data;
+      if (raw instanceof Blob) {
+        try {
+          const text = await raw.text();
+          const parsed = JSON.parse(text);
+          showApiError({ ...err, response: { ...err.response, data: parsed } }, 'Export Excel');
+          return;
+        } catch (_) {
+          /* fall through */
+        }
+      }
       showApiError(err, 'Export Excel');
     }
   };

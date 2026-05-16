@@ -82,6 +82,29 @@ class BacktestEngine:
             
         # Generate signals
         df_signals = self.active_strategy.generate_signals(data)
+        if not isinstance(df_signals, pd.DataFrame):
+            raise ValueError(
+                "generate_signals must return a pandas DataFrame with the same row count as the input "
+                "(do not return only df['signal'] or a Series)."
+            )
+        if "timestamp" not in df_signals.columns:
+            idx = df_signals.index
+            if pd.api.types.is_datetime64_any_dtype(idx.dtype):
+                df_signals = df_signals.copy()
+                df_signals["timestamp"] = idx
+            elif "timestamp" in data.columns and len(df_signals) == len(data):
+                df_signals = df_signals.copy()
+                df_signals["timestamp"] = data["timestamp"].to_numpy(copy=False)
+            else:
+                raise ValueError(
+                    "Strategy output must include a 'timestamp' column aligned with the input bars. "
+                    "Keep the column when returning (avoid `return df.set_index('timestamp')` without restoring it)."
+                )
+        if "close" not in df_signals.columns:
+            raise ValueError(
+                "Strategy output must include a 'close' column (same length as input). "
+                "Use df = data.copy() before computing indicators."
+            )
         logger.info(
             "[Backtest] Starting simulation rows=%s strategy=%s",
             len(df_signals),

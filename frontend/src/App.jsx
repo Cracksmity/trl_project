@@ -7,6 +7,7 @@ import {
 } from 'recharts';
 import axios from 'axios';
 import { Activity, Code, Settings, BarChart2, PieChart, Database, GitCompare } from 'lucide-react';
+import WorkspaceSettingsDrawer from './components/WorkspaceSettingsDrawer';
 
 /** Empty in dev: Vite proxies `/api` to the backend (see vite.config.js). For production builds without a proxy, set VITE_API_URL. */
 const API_BASE = import.meta.env.VITE_API_URL ?? '';
@@ -84,6 +85,16 @@ function formatFileSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Match Strategy Lab template names to analytics portfolio display names. */
+function templateToDisplayName(templateName) {
+  if (!templateName) return '';
+  let name = String(templateName).replace(/_/g, ' ').trim();
+  if (name.endsWith('Strategy') && name.length > 'Strategy'.length) {
+    name = name.slice(0, -'Strategy'.length).trim();
+  }
+  return name;
 }
 
 const DEFAULT_STRATEGY = `class CustomStrategy(Strategy):
@@ -268,8 +279,16 @@ export default function App() {
   
   // Analytics State
   const [analyticsData, setAnalyticsData] = useState(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState(null);
   const [portfolioWeights, setPortfolioWeights] = useState({});
-  
+  const [portfolioStrategies, setPortfolioStrategies] = useState([]);
+  const [clearCacheIncludePartitions, setClearCacheIncludePartitions] = useState(false);
+  const [clearCacheIncludeTemp, setClearCacheIncludeTemp] = useState(false);
+  const [isClearingCache, setIsClearingCache] = useState(false);
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
+  const [settingsDrawerTab, setSettingsDrawerTab] = useState('portfolio');
+
   // Comparison State
   const [historicalRuns, setHistoricalRuns] = useState([]);
   const [selectedRuns, setSelectedRuns] = useState([]);
@@ -319,14 +338,20 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (activeTab === 'analytics' && !analyticsData) {
+    if (activeTab === 'analytics' && !analyticsData && !analyticsLoading) {
       fetchAnalytics();
     }
     if (activeTab === 'compare') {
       fetchHistoricalRuns();
     }
-    if (activeTab === 'backtest') {
+    if (activeTab === 'backtest' || activeTab === 'ingestion') {
       fetchCacheOptions();
+    }
+    if (activeTab === 'analytics') {
+      fetchPortfolioStrategies();
+    }
+    if (activeTab === 'strategy') {
+      fetchPortfolioStrategies();
     }
   }, [activeTab]);
 
@@ -344,17 +369,185 @@ export default function App() {
     loadTemplates();
   }, []);
 
-  const fetchAnalytics = async () => {
+  const invalidateAnalytics = () => {
+    setAnalyticsData(null);
+    setAnalyticsError(null);
+  };
+
+  const fetchAnalytics = async (force = false) => {
+    if (analyticsLoading && !force) return;
+    setAnalyticsLoading(true);
+    setAnalyticsError(null);
     try {
       const res = await axios.get(apiUrl('/api/analytics'));
       setAnalyticsData(res.data);
-      
-      // Init default weights equally
       const weights = {};
-      res.data.portfolio_strategies.forEach(s => weights[s] = 20);
+      (res.data.portfolio_strategies || []).forEach((s) => {
+        weights[s] = 20;
+      });
       setPortfolioWeights(weights);
     } catch (err) {
-      console.error("Failed to fetch analytics", err);
+      console.error('Failed to fetch analytics', err);
+      let msg = err?.message ?? 'Failed to load analytics';
+      const data = err?.response?.data;
+      if (data?.detail) msg = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      setAnalyticsError(msg);
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  };
+
+  const refreshAnalytics = async () => {
+    invalidateAnalytics();
+    await fetchAnalytics(true);
+    await fetchPortfolioStrategies();
+  };
+
+  const fetchPortfolioStrategies = async () => {
+    try {
+      const res = await axios.get(apiUrl('/api/strategies/portfolio'));
+      setPortfolioStrategies(Array.isArray(res.data?.strategies) ? res.data.strategies : []);
+    } catch (err) {
+      console.error('Failed to fetch portfolio strategies', err);
+    }
+  };
+
+  const openSettingsDrawer = (tab = 'portfolio') => {
+    setSettingsDrawerTab(tab);
+    setSettingsDrawerOpen(true);
+    if (tab === 'portfolio') fetchPortfolioStrategies();
+    if (tab === 'cache') fetchCacheOptions();
+    if (tab === 'history') fetchHistoricalRuns();
+  };
+
+  const isCustomTemplate = (name) => customStrategies.some((c) => c.name === name);
+
+  const selectedTemplatePortfolioEntry = useMemo(() => {
+    if (!selectedTemplate) return null;
+    const display = templateToDisplayName(selectedTemplate);
+    return portfolioStrategies.find((s) => s.display_name === display) || null;
+  }, [selectedTemplate, portfolioStrategies]);
+
+  const handleClearCache = async (target = '*', cacheName = null) => {
+    const label = cacheName || target || 'all caches';
+    if (!window.confirm(`Delete market data cache for ${label}?`)) return;
+    setIsClearingCache(true);
+    setError(null);
+    try {
+      const params = {
+        include_partitions: clearCacheIncludePartitions,
+        include_temp: clearCacheIncludeTemp,
+      };
+      const url = cacheName
+        ? apiUrl(`/api/caches/${encodeURIComponent(cacheName)}`)
+        : apiUrl('/api/caches');
+      if (!cacheName) params.target = target;
+      const res = await axios.delete(url, { params });
+      if (res.data?.failed?.length) {
+        setErrorTitle('Cache cleanup');
+        setError(
+          `Removed ${res.data.deleted?.length ?? 0} item(s); ${res.data.failed.length} could not be deleted (file may be locked).`
+        );
+      }
+      if (cacheName && selectedCacheFile === cacheName) {
+        setSelectedCacheFile('');
+      }
+      await fetchCacheOptions();
+    } catch (err) {
+      showApiError(err, 'Cache cleanup');
+    } finally {
+      setIsClearingCache(false);
+    }
+  };
+
+  const handleDeleteExecution = async (executionId, e) => {
+    if (e) e.stopPropagation();
+    if (!window.confirm(`Permanently delete run #${executionId} and its result files?`)) return;
+    try {
+      await axios.delete(apiUrl(`/api/executions/${executionId}`));
+      setSelectedRuns((prev) => prev.filter((id) => id !== executionId));
+      if (results?.backtest_id === executionId) {
+        setResults(null);
+      }
+      if (comparisonData?.executions?.some((ex) => ex.id === executionId)) {
+        setComparisonData(null);
+      }
+      await fetchHistoricalRuns();
+      await fetchSidebarRecents();
+      await refreshAnalytics();
+    } catch (err) {
+      showApiError(err, 'Delete execution');
+    }
+  };
+
+  const handleClearAllExecutions = async () => {
+    if (!window.confirm('Delete ALL saved backtest runs and result files? This cannot be undone.')) return;
+    try {
+      await axios.delete(apiUrl('/api/executions'), { params: { confirm: true } });
+      setSelectedRuns([]);
+      setComparisonData(null);
+      setResults(null);
+      await fetchHistoricalRuns();
+      await fetchSidebarRecents();
+      await refreshAnalytics();
+    } catch (err) {
+      showApiError(err, 'Clear run history');
+    }
+  };
+
+  const handleExcludeStrategy = async (displayName) => {
+    try {
+      await axios.post(apiUrl('/api/strategies/exclude'), { display_name: displayName });
+      await refreshAnalytics();
+    } catch (err) {
+      showApiError(err, 'Hide strategy');
+    }
+  };
+
+  const handleUnexcludeStrategy = async (displayName) => {
+    try {
+      await axios.delete(apiUrl(`/api/strategies/exclude/${encodeURIComponent(displayName)}`));
+      await refreshAnalytics();
+    } catch (err) {
+      showApiError(err, 'Show strategy');
+    }
+  };
+
+  const handleHardDeleteStrategyRuns = async (displayName) => {
+    if (
+      !window.confirm(
+        `Delete ALL backtest runs for "${displayName}" and remove from analytics? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await axios.delete(apiUrl(`/api/strategies/${encodeURIComponent(displayName)}/runs`), {
+        params: { confirm: true },
+      });
+      const deletedIds = res.data?.deleted_ids || [];
+      setSelectedRuns((prev) => prev.filter((id) => !deletedIds.includes(id)));
+      setComparisonData(null);
+      if (results?.backtest_id && deletedIds.includes(results.backtest_id)) {
+        setResults(null);
+      }
+      await fetchHistoricalRuns();
+      await fetchSidebarRecents();
+      await refreshAnalytics();
+    } catch (err) {
+      showApiError(err, 'Delete strategy runs');
+    }
+  };
+
+  const deleteCustomStrategy = (name) => {
+    if (!window.confirm(`Remove custom strategy "${name}" from your library?`)) return;
+    setCustomStrategies((prev) => {
+      const next = prev.filter((c) => c.name !== name);
+      writeCustomStrategiesToStorage(next);
+      return next;
+    });
+    if (selectedTemplate === name) {
+      setSelectedTemplate('');
     }
   };
 
@@ -401,7 +594,13 @@ export default function App() {
         setError(res.data?.error || 'Could not load that execution.');
       }
     } catch (err) {
-      showApiError(err, 'Execution');
+      if (err?.response?.status === 404) {
+        setErrorTitle('Execution');
+        setError('That run was deleted or no longer exists.');
+        if (results?.backtest_id === id) setResults(null);
+      } else {
+        showApiError(err, 'Execution');
+      }
     }
   };
 
@@ -454,6 +653,10 @@ export default function App() {
       const res = await axios.get(apiUrl('/api/caches'));
       const caches = Array.isArray(res.data?.caches) ? res.data.caches : [];
       setCacheOptions(caches);
+      const names = new Set(caches.map((c) => c.name));
+      if (selectedCacheFile && !names.has(selectedCacheFile)) {
+        setSelectedCacheFile('');
+      }
       if (caches.length > 0 && !selectedCacheFile) {
         setSelectedCacheFile(caches[0].name);
       }
@@ -655,6 +858,9 @@ export default function App() {
       if (response.data.success) {
         setResults(response.data);
         setActiveTab('dashboard');
+        invalidateAnalytics();
+        fetchAnalytics(true);
+        fetchPortfolioStrategies();
       } else {
         setErrorTitle('Backtest');
         setError(response.data.error || 'The backtest engine returned an error.');
@@ -700,6 +906,7 @@ export default function App() {
       if (response.data.status === 'SUCCESS') {
         setIngestResult(response.data);
         fetchSidebarRecents();
+        fetchCacheOptions();
       } else {
         setErrorTitle('Data ingestion');
         setError(response.data.message || 'Ingestion failed.');
@@ -988,6 +1195,20 @@ export default function App() {
             </ul>
           </div>
         )}
+
+        <div style={{ marginTop: 'auto' }}>
+          <div className="sidebar-settings-divider" />
+          <div
+            className={`tab sidebar-settings-tab${settingsDrawerOpen ? ' sidebar-settings-tab--open' : ''}`}
+            onClick={() => openSettingsDrawer('portfolio')}
+            style={{ display: 'flex', alignItems: 'center', gap: '12px' }}
+          >
+            <Settings size={18} /> Lab Settings
+            {portfolioStrategies.length > 0 && (
+              <span className="sidebar-settings-badge">{portfolioStrategies.length}</span>
+            )}
+          </div>
+        </div>
       </aside>
 
       <main className="main-content">
@@ -1138,6 +1359,18 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            <p className="ingestion-cache-link" style={{ marginTop: '24px', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
+              Market caches are managed in Lab settings (Cache tab).
+              <button
+                type="button"
+                className="btn-link"
+                style={{ marginLeft: '8px' }}
+                onClick={() => openSettingsDrawer('cache')}
+              >
+                Open cache settings
+              </button>
+            </p>
           </div>
         )}
 
@@ -1226,6 +1459,13 @@ export default function App() {
                             <button type="button" className="btn-outline" onClick={(e) => { e.stopPropagation(); loadExecutionToDashboard(run.id); }}>
                               Open in dashboard
                             </button>
+                            <button
+                              type="button"
+                              className="btn-outline btn-outline--danger"
+                              onClick={(e) => handleDeleteExecution(run.id, e)}
+                            >
+                              Delete
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -1240,6 +1480,14 @@ export default function App() {
                     style={{ width: '100%' }}
                   >
                     {isComparing ? <><div className="loader"></div> Comparing...</> : `Compare Selected (${selectedRuns.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-outline btn-outline--danger"
+                    style={{ width: '100%', marginTop: '10px' }}
+                    onClick={handleClearAllExecutions}
+                  >
+                    Clear all run history
                   </button>
                 </div>
               </div>
@@ -1427,15 +1675,40 @@ export default function App() {
         {activeTab === 'analytics' && (
           <div className="animate-fade-in analytics-grid-main">
             <h1>Advanced Portfolio Analytics</h1>
+
+            <div className="analytics-toolbar">
+              <span className="analytics-toolbar__summary">
+                {analyticsData?.portfolio_strategies?.length ?? portfolioStrategies.length ?? 0} strategies
+                {(analyticsData?.excluded_strategies?.length ?? 0) > 0 && (
+                  <> · {analyticsData.excluded_strategies.length} hidden from matrix</>
+                )}
+              </span>
+              <button type="button" className="btn-secondary" onClick={() => openSettingsDrawer('portfolio')}>
+                Manage portfolio
+              </button>
+            </div>
             
-            {!analyticsData ? (
+            {analyticsLoading ? (
               <div style={{ textAlign: 'center', padding: '64px' }}><div className="loader" style={{margin: 'auto'}}></div><p>Aggregating Metrics...</p></div>
+            ) : analyticsError ? (
+              <div className="glass-panel" style={{ padding: '32px', textAlign: 'center' }}>
+                <p style={{ color: 'var(--accent-red)', marginBottom: '16px' }}>{analyticsError}</p>
+                <button type="button" className="btn-primary" onClick={() => fetchAnalytics(true)}>Retry</button>
+              </div>
+            ) : !analyticsData ? (
+              <div style={{ textAlign: 'center', padding: '64px' }}><p style={{ color: 'var(--text-secondary)' }}>No analytics data yet. Run backtests to populate metrics.</p></div>
             ) : (
               <>
                 <div className="analytics-subtabs" role="tablist" aria-label="Analytics views">
                   {[
                     { id: 'scatter', label: 'Risk vs return' },
-                    { id: 'correlation', label: 'Correlations' },
+                    {
+                      id: 'correlation',
+                      label:
+                        (analyticsData?.excluded_strategies?.length ?? 0) > 0
+                          ? `Correlations (${analyticsData.excluded_strategies.length} hidden)`
+                          : 'Correlations',
+                    },
                     { id: 'portfolio', label: 'Portfolio' },
                     { id: 'monte', label: 'Monte Carlo' },
                   ].map((t) => (
@@ -1763,6 +2036,7 @@ export default function App() {
                     {strategyTemplates.map((tpl) => (
                       <option key={tpl.name} value={tpl.name}>
                         {tpl.name}
+                        {isCustomTemplate(tpl.name) ? ' (saved)' : ''}
                       </option>
                     ))}
                   </select>
@@ -1784,6 +2058,17 @@ export default function App() {
                 >
                   Save strategy
                 </button>
+                {selectedTemplate && isCustomTemplate(selectedTemplate) && (
+                  <button
+                    type="button"
+                    className="btn-outline btn-outline--danger"
+                    title="Removes code from this browser only. Does not delete backtest runs."
+                    onClick={() => deleteCustomStrategy(selectedTemplate)}
+                    style={{ flex: '0 0 auto', padding: '10px 16px', borderRadius: '8px' }}
+                  >
+                    Remove saved template
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setAiGenerateModalOpen(true)}
@@ -1804,6 +2089,14 @@ export default function App() {
                   Generate AI Strategy
                 </button>
               </div>
+              {selectedTemplatePortfolioEntry && (
+                <p className="strategy-lab-portfolio-hint" style={{ marginTop: '12px', marginBottom: 0, fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
+                  &quot;{templateToDisplayName(selectedTemplate)}&quot; has {selectedTemplatePortfolioEntry.run_count} backtest run(s) in history.{' '}
+                  <button type="button" className="btn-link" onClick={() => openSettingsDrawer('portfolio')}>
+                    Manage in Lab settings
+                  </button>
+                </p>
+              )}
             </div>
             
             <div
@@ -2246,6 +2539,28 @@ export default function App() {
         )}
       </main>
       </div>
+
+      <WorkspaceSettingsDrawer
+        open={settingsDrawerOpen}
+        onClose={() => setSettingsDrawerOpen(false)}
+        activeTab={settingsDrawerTab}
+        onTabChange={setSettingsDrawerTab}
+        portfolioStrategies={portfolioStrategies}
+        onExcludeStrategy={handleExcludeStrategy}
+        onUnexcludeStrategy={handleUnexcludeStrategy}
+        onHardDeleteStrategyRuns={handleHardDeleteStrategyRuns}
+        onRefreshAnalytics={refreshAnalytics}
+        cacheOptions={cacheOptions}
+        clearCacheIncludePartitions={clearCacheIncludePartitions}
+        setClearCacheIncludePartitions={setClearCacheIncludePartitions}
+        clearCacheIncludeTemp={clearCacheIncludeTemp}
+        setClearCacheIncludeTemp={setClearCacheIncludeTemp}
+        isClearingCache={isClearingCache}
+        onClearCache={handleClearCache}
+        formatFileSize={formatFileSize}
+        runCount={historicalRuns.length}
+        onClearAllExecutions={handleClearAllExecutions}
+      />
 
       {aiGenerateModalOpen && (
         <div

@@ -27,12 +27,37 @@ ENV/
 .env.*
 !.env.example
 
-# IDE
+# IDE / OS
 .idea/
 .vscode/
 *.swp
 *.swo
+.DS_Store
+Thumbs.db
 
 # Upload scratch (runtime); keep directory with .gitkeep
 data/db/temp/*
 !data/db/temp/.gitkeep
+
+# Runtime / local data (not versioned)
+data/db/*.db
+data/db/lifecycle_meta.json
+data/db/cache/*
+!data/db/cache/.gitkeep
+data/db/partitions/*
+!data/db/partitions/.gitkeep
+data/results/*
+!data/results/.gitkeep
+
+# Large datasets (keep only samples under test_datasets)
+CSV/
+data/*.csv
+!data/test_datasets/
+
+# Local PDF tooling artifacts
+temp_pdf.txt
+read_pdf.py
+
+# Root assets superseded by frontend/public
+Gemini_Generated_Image_.png
+Gemini_Generated_Image_.svg

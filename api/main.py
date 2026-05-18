@@ -125,15 +125,19 @@ def _load_exec_series(path: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
-def _strategy_display_name(raw_name: str) -> str:
-    if not raw_name:
-        return "UserStrategy"
-    name = str(raw_name).replace("_", " ").strip()
-    if name.endswith("Strategy") and len(name) > len("Strategy"):
-        name = name[:-8]
-    return name.strip() or "UserStrategy"
-
-
+from core.strategy_names import strategy_display_name
+from core.lifecycle import (
+    clear_cache,
+    clear_all_executions,
+    delete_execution,
+    delete_executions_by_strategy,
+    exclude_strategy,
+    get_excluded_strategies,
+    lifecycle_result_to_dict,
+    list_portfolio_strategies,
+    unexclude_strategy,
+    validate_cache_basename,
+)
 from core.ai_strategy_prompt import (
     GenerateAiStrategyRequest,
     build_chat_messages,
@@ -463,6 +467,10 @@ class CompareRequest(BaseModel):
     execution_ids: List[int]
 
 
+class ExcludeStrategyRequest(BaseModel):
+    display_name: str = Field(..., min_length=1)
+
+
 # --- Module-level DB setup (H2: avoid recreating engine per request) ---
 os.makedirs("data/db", exist_ok=True)
 os.makedirs("data/results", exist_ok=True)
@@ -664,6 +672,48 @@ def list_cache_files():
             except OSError:
                 continue
     return JSONResponse(content={"caches": cache_files})
+
+
+@app.delete("/api/caches")
+def delete_caches(
+    target: Optional[str] = Query("*"),
+    include_partitions: bool = Query(False),
+    include_temp: bool = Query(False),
+):
+    """Clear market-data cache (and optionally partitions/temp) for target or all tickers."""
+    result = clear_cache(target, include_partitions=include_partitions, include_temp=include_temp)
+    payload = lifecycle_result_to_dict(result)
+    logger.info(
+        "clear_cache target=%s deleted=%s failed=%s",
+        payload.get("target"),
+        len(payload.get("deleted", [])),
+        len(payload.get("failed", [])),
+    )
+    status = 200 if payload.get("success") else 400
+    if payload.get("error"):
+        return JSONResponse(status_code=status, content=payload)
+    return JSONResponse(content=payload)
+
+
+@app.delete("/api/caches/{cache_name}")
+def delete_cache_by_name(
+    cache_name: str,
+    include_partitions: bool = Query(False),
+    include_temp: bool = Query(False),
+):
+    try:
+        base = validate_cache_basename(cache_name)
+        ticker = base[: -len("_latest.parquet")]
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    result = clear_cache(
+        ticker,
+        include_partitions=include_partitions,
+        include_temp=include_temp,
+    )
+    payload = lifecycle_result_to_dict(result)
+    logger.info("clear_cache file=%s deleted=%s", cache_name, len(payload.get("deleted", [])))
+    return JSONResponse(content=payload)
 
 
 @app.post("/api/dataset-preview")
@@ -1076,6 +1126,8 @@ def get_analytics():
     for (bt_id,) in trade_rows:
         trade_counts[bt_id] = trade_counts.get(bt_id, 0) + 1
 
+    excluded = get_excluded_strategies()
+
     if not rows:
         return JSONResponse(
             content={
@@ -1083,12 +1135,15 @@ def get_analytics():
                 "correlation": [],
                 "monte_carlo": [],
                 "portfolio_strategies": [],
+                "excluded_strategies": sorted(excluded),
             }
         )
 
     grouped = {}
     for bt, pm in rows:
-        key = _strategy_display_name(bt.strategy_name or "UserStrategy")
+        key = strategy_display_name(bt.strategy_name or "UserStrategy")
+        if key in excluded:
+            continue
         bucket = grouped.setdefault(
             key,
             {
@@ -1177,9 +1232,47 @@ def get_analytics():
                 "correlation": corr_matrix,
                 "monte_carlo": mc_paths,
                 "portfolio_strategies": strategies,
+                "excluded_strategies": sorted(excluded),
             }
         )
     )
+
+
+@app.get("/api/strategies/portfolio")
+def get_portfolio_strategies():
+    with Session(db_engine) as session:
+        strategies = list_portfolio_strategies(session)
+    return JSONResponse(content={"strategies": strategies})
+
+
+@app.post("/api/strategies/exclude")
+def post_exclude_strategy(req: ExcludeStrategyRequest):
+    try:
+        exclude_strategy(req.display_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    logger.info("excluded strategy from analytics: %s", req.display_name)
+    return JSONResponse(content={"success": True, "display_name": req.display_name.strip()})
+
+
+@app.delete("/api/strategies/exclude/{display_name}")
+def delete_exclude_strategy(display_name: str):
+    unexclude_strategy(display_name)
+    logger.info("unexcluded strategy from analytics: %s", display_name)
+    return JSONResponse(content={"success": True, "display_name": display_name})
+
+
+@app.delete("/api/strategies/{display_name}/runs")
+def delete_strategy_runs(display_name: str, confirm: bool = Query(False)):
+    with Session(db_engine) as session:
+        result = delete_executions_by_strategy(session, display_name, confirmed=confirm)
+    payload = lifecycle_result_to_dict(result)
+    if not payload.get("success"):
+        code = 400 if payload.get("error", "").startswith("confirm") else 404
+        raise HTTPException(status_code=code, detail=payload.get("error", "Delete failed"))
+    logger.info("hard-deleted runs for strategy %s: %s", display_name, payload.get("deleted_ids"))
+    return JSONResponse(content=payload)
+
 
 @app.get("/api/export/{backtest_id}")
 def export_report(backtest_id: int):
@@ -1334,6 +1427,36 @@ def get_executions(
             )
         return res
 
+
+@app.delete("/api/executions/{execution_id}")
+def delete_execution_route(execution_id: int):
+    with Session(db_engine) as session:
+        result = delete_execution(session, execution_id)
+    payload = lifecycle_result_to_dict(result)
+    if not payload.get("success"):
+        raise HTTPException(status_code=404, detail=payload.get("error", "Not found"))
+    logger.info("deleted execution %s", execution_id)
+    return JSONResponse(content=payload)
+
+
+@app.delete("/api/executions")
+def delete_executions_bulk(
+    confirm: bool = Query(False),
+    strategy_name: Optional[str] = Query(None),
+):
+    with Session(db_engine) as session:
+        if strategy_name and strategy_name.strip():
+            result = delete_executions_by_strategy(
+                session, strategy_name.strip(), confirmed=confirm
+            )
+        else:
+            result = clear_all_executions(session, confirmed=confirm)
+    payload = lifecycle_result_to_dict(result)
+    if not payload.get("success"):
+        code = 400 if "confirm" in str(payload.get("error", "")).lower() else 404
+        raise HTTPException(status_code=code, detail=payload.get("error", "Delete failed"))
+    logger.info("bulk delete executions: %s ids", len(payload.get("deleted_ids", [])))
+    return JSONResponse(content=payload)
 
 
 @app.post("/api/compare")

@@ -1,23 +1,23 @@
-# TRL Project
+# TRL Backtesting Lab
 
-Plataforma de backtesting e ingesta de datos para estrategias de trading, con API en FastAPI y frontend en React + Vite.
+[![CI](https://github.com/YOUR_USER/trl-backtesting-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_USER/trl-backtesting-lab/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Arquitectura general
+Plataforma de **backtesting**, **ingesta de datos**, **optimización de parámetros**, **analytics** y **comparación** de estrategias de trading. API en **FastAPI**, UI en **React + Vite**, persistencia en **SQLite** y **Parquet**.
 
-- Backend/API: `api/`
-- Motor de backtesting y optimización: `core/`
-- Estrategias: `strategies/`
-- Persistencia (SQLAlchemy + SQLite): `db/`
-- Frontend: `frontend/`
-- Pruebas: `tests/`
-- Datos y resultados: `data/`, `CSV/`
+> **Disclaimer:** Herramienta educativa y de investigación. No constituye asesoría financiera ni recomendación de inversión.
 
-## Requisitos
+## Características
 
-- Python 3.10+ (recomendado)
-- Node.js 18+ y npm
+- Backtest simple y walk-forward con motor propio (`core/engine.py`)
+- Optimización: Random Search, Grid Search, Algoritmo Genético
+- Pipeline de ingesta (CSV local, URL HTTP) con particionado Parquet
+- Dashboard de analytics, historial de ejecuciones y exportación (CSV / Excel)
+- Strategy Lab con plantillas y generación opcional vía OpenAI
 
-## Instalación
+## Inicio rápido (sin OpenAI)
+
+La mayoría de funciones **no requieren** clave de OpenAI. Solo `/api/generate_ai_strategy` la necesita.
 
 ### 1) Backend
 
@@ -26,6 +26,7 @@ python -m venv .venv
 # Windows PowerShell
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 ### 2) Frontend
@@ -33,102 +34,97 @@ pip install -r requirements.txt
 ```bash
 cd frontend
 npm install
-```
-
-## Ejecución en local
-
-### Backend (FastAPI)
-
-Desde la raíz del proyecto:
-
-```bash
-uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
-```
-
-Notas:
-- El frontend en desarrollo consume la API vía proxy `/api` hacia `http://127.0.0.1:8000` (ver `frontend/vite.config.js`).
-- Para generación de estrategia con IA (`/api/generate_ai_strategy`), define `OPENAI_API_KEY` antes de iniciar la API.
-
-Ejemplo en PowerShell:
-
-```powershell
-$env:OPENAI_API_KEY="sk-..."
-uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
-```
-
-### Frontend (Vite)
-
-En una terminal aparte:
-
-```bash
-cd frontend
 npm run dev
 ```
 
-## Scripts útiles
+Abre la URL que indique Vite (por defecto `http://localhost:5173`). El proxy de desarrollo envía `/api` a `http://127.0.0.1:8000`.
 
-En `frontend/package.json`:
+### 3) Datos de ejemplo
 
-- `npm run dev`: servidor de desarrollo Vite
-- `npm run build`: build de producción del frontend
-- `npm run preview`: previsualizar build
-- `npm run lint`: lint con ESLint
+Tras clonar, usa un CSV de muestra en el UI (carga de archivo) o en ingesta:
+
+- `data/test_datasets/bull_market_btc.csv`
+- `data/test_datasets/bear_market_eth.csv`
+- `data/test_datasets/sideways_market_aapl.csv`
+- `data/test_datasets/volatile_crypto_sol.csv`
+
+Las carpetas `data/db/partitions/`, `data/db/cache/` y `data/results/` se crean en runtime; no se versionan datos locales ni la base SQLite.
+
+## Strategy Lab (OpenAI, opcional)
+
+```bash
+cp .env.example .env
+# Edita .env y define OPENAI_API_KEY
+```
+
+PowerShell:
+
+```powershell
+$env:OPENAI_API_KEY = "your-key-here"
+uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
+```
 
 ## Pruebas
-
-Desde la raíz:
-
-```bash
-pytest
-```
-
-Pruebas lentas (SLA informativas):
-
-```bash
-pytest -m slow --durations=5
-```
-
-Excluir pruebas lentas:
 
 ```bash
 pytest -m "not slow"
 ```
 
-`pytest.ini` define el marcador `slow`.
+Pruebas lentas (SLA informativas): `pytest -m slow --durations=5`
 
-## Endpoints principales de la API
+## Arquitectura
 
-- `GET /api/status`
-- `GET /api/strategy-templates`
-- `POST /api/generate_ai_strategy`
-- `POST /api/backtest`
-- `GET /api/analytics`
-- `POST /api/ingest`
-- `GET /api/executions`
-- `GET /api/executions/{execution_id}`
-- `POST /api/compare`
-- `GET /api/export/{backtest_id}`
-- `POST /api/export-comparison`
-- `POST /api/export-comparison-xlsx`
+- Diagramas por caso de uso: [`docs/sequences-presentation.md`](docs/sequences-presentation.md)
+- Detalle UC1–UC5: `docs/uc*-sequences.md`
+
+Los PDFs SRS (`TRL_UC*.pdf`) **no están incluidos** en este repositorio público; la documentación Markdown es la referencia abierta. Ver [`docs/PUBLIC_RELEASE.md`](docs/PUBLIC_RELEASE.md) para publicar en GitHub.
+
+## Endpoints principales
+
+| Método | Ruta |
+|--------|------|
+| GET | `/api/status` |
+| GET | `/api/strategy-templates` |
+| POST | `/api/generate_ai_strategy` |
+| POST | `/api/backtest` |
+| GET | `/api/analytics` |
+| POST | `/api/ingest` |
+| GET | `/api/executions` |
+| GET | `/api/executions/{execution_id}` |
+| POST | `/api/compare` |
+| GET | `/api/export/{backtest_id}` |
+| POST | `/api/export-comparison` |
+| POST | `/api/export-comparison-xlsx` |
 
 ## Estructura del repositorio
 
 ```text
 trl_project/
-├─ api/
-├─ core/
-├─ strategies/
-├─ db/
-├─ frontend/
+├─ api/           # FastAPI
+├─ core/          # Motor, ingesta, optimización, reportes
+├─ strategies/    # Base de estrategias
+├─ db/            # Modelos SQLAlchemy
+├─ frontend/      # React + Vite
 ├─ tests/
-├─ data/
-├─ CSV/
-└─ scripts/
+├─ docs/
+└─ data/test_datasets/   # CSV de demo (versionados)
 ```
 
-## Dependencias opcionales y notas
+## Requisitos
 
-- `pyarrow`: mejora persistencia/exportes en formato Parquet. Sin esta dependencia, el sistema hace fallback a CSV.
-- `openpyxl`: necesaria para exportación Excel (`/api/export-comparison-xlsx`).
+- Python 3.10+ (CI usa 3.11)
+- Node.js 18+ y npm
 
-Estas dependencias ya están listadas en `requirements.txt`.
+## Portfolio / CV (bullets sugeridos)
+
+- Full-stack: FastAPI + React + SQLite/Parquet para plataforma de backtesting
+- Motor: simulación, walk-forward, optimización (Grid / Random / GA)
+- Calidad: suite `pytest`, diagramas de secuencia alineados a casos de uso
+
+## Licencia
+
+[MIT](LICENSE) — Copyright (c) 2026 Gu3r0
+
+## Seguridad
+
+Ver [SECURITY.md](SECURITY.md). No subas `.env` ni claves al repositorio.

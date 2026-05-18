@@ -1,6 +1,6 @@
 # TRL Backtesting Lab
 
-[![CI](https://github.com/YOUR_USER/trl-backtesting-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_USER/trl-backtesting-lab/actions/workflows/ci.yml)
+[![CI](https://github.com/Cracksmity/trl_project/actions/workflows/ci.yml/badge.svg)](https://github.com/Cracksmity/trl_project/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Plataforma de **backtesting**, **ingesta de datos**, **optimización de parámetros**, **analytics** y **comparación** de estrategias de trading. API en **FastAPI**, UI en **React + Vite**, persistencia en **SQLite** y **Parquet**.

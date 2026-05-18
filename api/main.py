@@ -134,6 +134,11 @@ def _strategy_display_name(raw_name: str) -> str:
     return name.strip() or "UserStrategy"
 
 
+from core.ai_strategy_prompt import (
+    GenerateAiStrategyRequest,
+    build_chat_messages,
+    resolve_mode,
+)
 from core.comparison_payload import build_comparison_payload
 from core.dataset_preview import build_dataset_preview_payload, normalize_raw_csv_before_datahandler
 from core.data_handler import DataHandler
@@ -458,13 +463,6 @@ class CompareRequest(BaseModel):
     execution_ids: List[int]
 
 
-class GenerateAiStrategyRequest(BaseModel):
-    user_prompt: Optional[str] = Field(
-        default=None,
-        description="Optional instructions for the model (defaults to a generic strategy-generation prompt).",
-    )
-
-
 # --- Module-level DB setup (H2: avoid recreating engine per request) ---
 os.makedirs("data/db", exist_ok=True)
 os.makedirs("data/results", exist_ok=True)
@@ -511,41 +509,6 @@ def _strip_markdown_code_fences(raw: str) -> str:
         body = body.rstrip()[:-3].rstrip()
     return body.strip()
 
-
-_AI_STRATEGY_RUNTIME_NOTE = (
-    "Runtime compatibility: the backtest sandbox injects globals Strategy, pd (pandas), and np (numpy). "
-    "Write code like the built-in Strategy Lab templates — typically a single class using Strategy, pd, np "
-    "without importing os, sys, subprocess, pathlib, socket, or other blocked modules."
-)
-
-_AI_STRATEGY_SYSTEM_PROMPT = (
-    "You are an expert Quant Developer. Generate a full Python trading strategy.\n"
-    "STRICT REQUIREMENTS:\n\n"
-    "The code must be a class inheriting from Strategy.\n\n"
-    "You must implement __init__, generate_signals(self, data), and set_parameters(self, params).\n\n"
-    "The data parameter in generate_signals is a pandas DataFrame with columns: "
-    "'open', 'high', 'low', 'close', 'volume'.\n\n"
-    "The logic must be vectorized using pandas. The method generate_signals must return the DataFrame "
-    "with a new column named 'signal', where 1 = long, -1 = short, 0 = neutral.\n\n"
-    "Manage NaNs using .ffill().fillna(0).\n\n"
-    "Return ONLY valid Python code. Do not include markdown code blocks like python... "
-    "or any other text.\n\n"
-    "Your output structure must perfectly match the code style and method definitions "
-    "seen in the existing Strategyes.\n\n"
-    "PARAMETER CONVENTIONS (MANDATORY for optimizer compatibility):\n"
-    "__init__ MUST accept ONLY parameters from this exact whitelist: "
-    "short_window: int, long_window: int, rsi_period: int. Use ONE of these two signatures:\n"
-    "  (a) def __init__(self, short_window: int = <N>, long_window: int = <M>):  "
-    "for moving-average / windowed strategies\n"
-    "  (b) def __init__(self, rsi_period: int = <N>):  for RSI / oscillator strategies\n"
-    "Do NOT add any other __init__ parameters (no lookback, atr_period, vwap_period, "
-    "bb_window, bb_std, threshold, etc.). Encode every other threshold or constant directly "
-    "inside generate_signals as a hardcoded number.\n"
-    "set_parameters MUST update only the same attributes used in __init__ "
-    "(short_window/long_window OR rsi_period).\n"
-    "The class name must be a concise descriptive PascalCase identifier ending in 'Strategy'.\n\n"
-    + _AI_STRATEGY_RUNTIME_NOTE
-)
 
 _ALLOWED_AI_INIT_PARAMS = {"short_window", "long_window", "rsi_period"}
 
@@ -596,11 +559,6 @@ def _validate_ai_strategy_compat(code: str) -> Tuple[Optional[str], Optional[str
         )
     return strategy_class.name, None
 
-_DEFAULT_AI_USER_PROMPT = (
-    "Generate a novel systematic trading strategy suitable for OHLCV crypto/equity bars."
-)
-
-
 app = FastAPI(title="Trading Research Lab API")
 
 # Allow CORS for Vite frontend
@@ -649,16 +607,14 @@ def generate_ai_strategy(req: GenerateAiStrategyRequest):
         )
 
     model = os.getenv("OPENAI_MODEL", "gpt-5.5")
-    user_message = (req.user_prompt or "").strip() or _DEFAULT_AI_USER_PROMPT
+    prompt_mode = resolve_mode(req)
+    messages = build_chat_messages(req)
 
     try:
         client = OpenAI(api_key=api_key)
         completion = client.chat.completions.create(
             model=model,
-            messages=[
-                {"role": "system", "content": _AI_STRATEGY_SYSTEM_PROMPT},
-                {"role": "user", "content": user_message},
-            ],
+            messages=messages,
         )
         raw = completion.choices[0].message.content
         if raw is None or not str(raw).strip():
@@ -673,7 +629,12 @@ def generate_ai_strategy(req: GenerateAiStrategyRequest):
         if compat_error:
             return JSONResponse(content={"success": False, "error": compat_error, "code": code})
         return JSONResponse(
-            content={"success": True, "code": code, "class_name": class_name}
+            content={
+                "success": True,
+                "code": code,
+                "class_name": class_name,
+                "prompt_mode": prompt_mode,
+            }
         )
     except Exception as e:
         logger.exception("generate_ai_strategy failed: %s", e)

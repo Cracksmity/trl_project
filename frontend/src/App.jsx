@@ -198,6 +198,13 @@ export default function App() {
   const [saveStrategyNameInput, setSaveStrategyNameInput] = useState('');
   const [isAiGeneratingStrategy, setIsAiGeneratingStrategy] = useState(false);
   const [aiGeneratedStrategyName, setAiGeneratedStrategyName] = useState('');
+  const [aiGenerateModalOpen, setAiGenerateModalOpen] = useState(false);
+  const [aiStrategyBrief, setAiStrategyBrief] = useState('');
+  const [aiStrategyFamily, setAiStrategyFamily] = useState('auto');
+  const [aiStrategyTimeframe, setAiStrategyTimeframe] = useState('');
+  const [aiStrategyRegime, setAiStrategyRegime] = useState('');
+  const [aiStrategyTicker, setAiStrategyTicker] = useState('');
+  const [aiUseBacktestContext, setAiUseBacktestContext] = useState(false);
 
   const strategyTemplates = useMemo(() => {
     const customNames = new Set(customStrategies.map((c) => c.name));
@@ -271,6 +278,14 @@ export default function App() {
   const [execStrategyFilter, setExecStrategyFilter] = useState('');
   const [execFromDate, setExecFromDate] = useState('');
   const [execToDate, setExecToDate] = useState('');
+
+  const filteredHistoricalRuns = useMemo(() => {
+    const q = execStrategyFilter.trim().toLowerCase();
+    return historicalRuns.filter((run) => {
+      if (q && !(run.strategy_name ?? '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [historicalRuns, execStrategyFilter]);
 
   const [sidebarRecentRuns, setSidebarRecentRuns] = useState([]);
   const [analyticsPanel, setAnalyticsPanel] = useState('scatter');
@@ -346,7 +361,6 @@ export default function App() {
   const fetchHistoricalRuns = async () => {
     try {
       const params = {};
-      if (execStrategyFilter.trim()) params.strategy_name = execStrategyFilter.trim();
       if (execFromDate.trim()) params.from_date = execFromDate.trim();
       if (execToDate.trim()) params.to_date = execToDate.trim();
       const res = await axios.get(apiUrl('/api/executions'), { params });
@@ -400,6 +414,18 @@ export default function App() {
     }));
   }, [comparisonData]);
 
+  const compareWinners = useMemo(() => {
+    if (!comparisonData?.executions?.length) return null;
+    const exs = comparisonData.executions;
+    let bestReturn = exs[0], bestSharpe = exs[0], lowestDD = exs[0];
+    exs.forEach((ex) => {
+      if (Number(ex.metrics?.total_return ?? -Infinity) > Number(bestReturn.metrics?.total_return ?? -Infinity)) bestReturn = ex;
+      if (Number(ex.metrics?.sharpe_ratio ?? -Infinity) > Number(bestSharpe.metrics?.sharpe_ratio ?? -Infinity)) bestSharpe = ex;
+      if (Number(ex.metrics?.max_drawdown ?? Infinity) < Number(lowestDD.metrics?.max_drawdown ?? Infinity)) lowestDD = ex;
+    });
+    return { bestReturn, bestSharpe, lowestDD };
+  }, [comparisonData]);
+
   const datasetPreviewChartData = useMemo(() => {
     if (!Array.isArray(datasetPreviewSeries) || datasetPreviewSeries.length === 0) return [];
     return datasetPreviewSeries
@@ -409,6 +435,19 @@ export default function App() {
       }))
       .filter((row) => row.ts != null && Number.isFinite(row.close));
   }, [datasetPreviewSeries]);
+
+  const isFullBacktestDateRange = useMemo(() => {
+    const { min, max } = datasetDateBounds;
+    if (!min || !max) return false;
+    return startDate === min && endDate === max;
+  }, [datasetDateBounds, startDate, endDate]);
+
+  const resetBacktestDateRange = () => {
+    const { min, max } = datasetDateBounds;
+    if (!min || !max) return;
+    setStartDate(min);
+    setEndDate(max);
+  };
 
   const fetchCacheOptions = async () => {
     try {
@@ -705,12 +744,53 @@ export default function App() {
     setAiGeneratedStrategyName('');
   };
 
-  const generateAiStrategy = async () => {
+  const inferTickerFromCacheName = (cacheName) => {
+    if (!cacheName) return '';
+    const m = String(cacheName).match(/^([A-Za-z0-9]+)_latest\.parquet$/i);
+    return m ? m[1].toUpperCase() : '';
+  };
+
+  const buildAiStrategyPayload = () => {
+    const payload = {};
+    const brief = aiStrategyBrief.trim();
+    if (brief) payload.brief = brief;
+    if (aiStrategyFamily && aiStrategyFamily !== 'auto') {
+      payload.strategy_family = aiStrategyFamily;
+    }
+    const timeframe = aiStrategyTimeframe.trim();
+    if (timeframe) payload.timeframe = timeframe;
+    const regime = aiStrategyRegime.trim();
+    if (regime) payload.market_regime = regime;
+
+    if (aiUseBacktestContext) {
+      if (selectedCacheFile) payload.cache_file = selectedCacheFile;
+      if (startDate) payload.start_date = startDate;
+      if (endDate) payload.end_date = endDate;
+      const fromCache = inferTickerFromCacheName(selectedCacheFile);
+      const ticker = (fromCache || ingestTicker.trim() || aiStrategyTicker.trim()).toUpperCase();
+      if (ticker) payload.ticker = ticker;
+    } else {
+      const manualTicker = aiStrategyTicker.trim();
+      if (manualTicker) payload.ticker = manualTicker.toUpperCase();
+    }
+    return payload;
+  };
+
+  const aiHasStructuredWithoutBrief =
+    !aiStrategyBrief.trim() &&
+    (aiUseBacktestContext ||
+      (aiStrategyFamily && aiStrategyFamily !== 'auto') ||
+      aiStrategyTimeframe.trim() ||
+      aiStrategyRegime.trim() ||
+      aiStrategyTicker.trim());
+
+  const submitAiStrategyGeneration = async () => {
+    setAiGenerateModalOpen(false);
     setIsAiGeneratingStrategy(true);
     try {
       const response = await axios.post(
         apiUrl('/api/generate_ai_strategy'),
-        {},
+        buildAiStrategyPayload(),
         { timeout: 120_000 },
       );
       const data = response.data;
@@ -1067,141 +1147,253 @@ export default function App() {
             <h1>Compare Experiments</h1>
             <p style={{ color: 'var(--text-secondary)', marginBottom: '32px' }}>Analyze performance deltas across multiple historical executions.</p>
             
-            <div style={{ display: 'flex', gap: '24px' }}>
-              <div className="glass-panel" style={{ flex: '0 0 350px', maxHeight: '700px', overflowY: 'auto' }}>
-                <h3>Historical Executions</h3>
-                <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginBottom: '12px' }}>Select 2 or more to compare</p>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '12px' }}>
-                  <input type="text" placeholder="Strategy name contains…" value={execStrategyFilter} onChange={(e) => setExecStrategyFilter(e.target.value)} style={{ padding: '8px' }} />
-                  <input type="date" value={execFromDate} onChange={(e) => setExecFromDate(e.target.value)} style={{ padding: '8px' }} />
-                  <input type="date" value={execToDate} onChange={(e) => setExecToDate(e.target.value)} style={{ padding: '8px' }} />
-                  <button type="button" className="btn-secondary" onClick={fetchHistoricalRuns} style={{ padding: '8px', borderRadius: '4px', cursor: 'pointer' }}>
-                    Apply filters
-                  </button>
+            <div className="compare-layout">
+              <div className="glass-panel compare-sidebar compare-layout__sidebar">
+                <div className="compare-sidebar__header">
+                  <div className="compare-sidebar__title">Historical Executions</div>
+                  <div className="compare-sidebar__subtitle">
+                    Select 2 or more to compare
+                    {selectedRuns.length > 0 && (
+                      <span className="compare-selection-count">{selectedRuns.length} selected</span>
+                    )}
+                  </div>
                 </div>
-                {historicalRuns.map(run => (
-                  <div key={run.id} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '12px', borderBottom: '1px solid var(--border-glass)' }}>
-                    <input 
-                      type="checkbox" 
-                      checked={selectedRuns.includes(run.id)} 
-                      onChange={(e) => {
-                        if (e.target.checked) setSelectedRuns([...selectedRuns, run.id]);
-                        else setSelectedRuns(selectedRuns.filter(id => id !== run.id));
-                      }}
-                    />
-                    <div style={{ flex: 1 }}>
-                      <div style={{ fontWeight: 'bold' }}>Run #{run.id}</div>
-                      {run.strategy_name && (
-                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{run.strategy_name}</div>
-                      )}
-                      <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{new Date(run.run_date).toLocaleString()}</div>
-                      <div style={{ fontSize: '0.75rem', color: 'var(--accent-green)' }}>Return: {run.total_return}% | Sharpe: {run.sharpe_ratio}</div>
-                      <button type="button" className="btn-outline" onClick={() => loadExecutionToDashboard(run.id)} style={{ marginTop: '6px', cursor: 'pointer' }}>
-                        Open in dashboard
-                      </button>
+
+                <form
+                  className="compare-filters"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    fetchHistoricalRuns();
+                  }}
+                >
+                  <div className="compare-filters__title">
+                    <span>🔍</span> Filters
+                  </div>
+                  <div className="compare-filters__field">
+                    <label>Strategy name</label>
+                    <input type="text" placeholder="Contains…" value={execStrategyFilter} onChange={(e) => setExecStrategyFilter(e.target.value)} />
+                  </div>
+                  <div className="compare-filters__dates">
+                    <div className="compare-filters__field">
+                      <label>From</label>
+                      <input type="date" value={execFromDate} onChange={(e) => setExecFromDate(e.target.value)} />
+                    </div>
+                    <div className="compare-filters__field">
+                      <label>To</label>
+                      <input type="date" value={execToDate} onChange={(e) => setExecToDate(e.target.value)} />
                     </div>
                   </div>
-                ))}
-                
-                <button 
-                  onClick={runComparison} 
-                  disabled={selectedRuns.length < 2 || isComparing} 
-                  style={{ marginTop: '16px', width: '100%' }}
-                >
-                  {isComparing ? 'Comparing...' : 'Compare Selected'}
-                </button>
+                  <button type="submit" className="btn-secondary" style={{ padding: '8px', borderRadius: '6px', fontSize: 'var(--text-sm)' }}>
+                    Apply filters
+                  </button>
+                </form>
+
+                <div className="compare-sidebar__runs">
+                  {filteredHistoricalRuns.map(run => {
+                    const ret = Number(run.total_return ?? 0);
+                    const isSelected = selectedRuns.includes(run.id);
+                    const isNeg = ret < 0;
+                    return (
+                      <div
+                        key={run.id}
+                        className={`compare-run-card${isNeg ? ' compare-run-card--negative' : ''}${isSelected ? ' compare-run-card--selected' : ''}`}
+                        onClick={() => toggleRunSelection(run.id)}
+                      >
+                        <input
+                          type="checkbox"
+                          className="compare-run-card__checkbox"
+                          checked={isSelected}
+                          onChange={() => {}}
+                          tabIndex={-1}
+                        />
+                        <div className="compare-run-card__body">
+                          <div className="compare-run-card__header">
+                            <span className="compare-run-card__id">Run #{run.id}</span>
+                            {run.strategy_name && (
+                              <span className="compare-run-card__badge">{run.strategy_name}</span>
+                            )}
+                          </div>
+                          <div className="compare-run-card__date">{new Date(run.run_date).toLocaleString()}</div>
+                          <div className="compare-run-card__metrics">
+                            <span className={`compare-run-card__metric ${ret >= 0 ? 'compare-run-card__metric--positive' : 'compare-run-card__metric--negative'}`}>
+                              {ret >= 0 ? '▲' : '▼'} {run.total_return}%
+                            </span>
+                            <span className="compare-run-card__metric" style={{ color: 'var(--text-secondary)' }}>
+                              Sharpe {run.sharpe_ratio}
+                            </span>
+                          </div>
+                          <div className="compare-run-card__actions">
+                            <button type="button" className="btn-outline" onClick={(e) => { e.stopPropagation(); loadExecutionToDashboard(run.id); }}>
+                              Open in dashboard
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="compare-sidebar__footer">
+                  <button 
+                    onClick={runComparison} 
+                    disabled={selectedRuns.length < 2 || isComparing} 
+                    style={{ width: '100%' }}
+                  >
+                    {isComparing ? <><div className="loader"></div> Comparing...</> : `Compare Selected (${selectedRuns.length})`}
+                  </button>
+                </div>
               </div>
               
-              <div style={{ flex: 1, minHeight: '320px' }}>
+              <div className="compare-layout__main">
                 {!comparisonData && (
-                  <div className="glass-panel compare-empty" style={{ height: '100%', minHeight: '280px' }}>
-                    <h3 style={{ marginTop: 0 }}>Comparison workspace</h3>
-                    <p style={{ color: 'var(--text-secondary)', marginBottom: 0, lineHeight: 1.55 }}>
-                      Select two or more runs in the list, then click <strong>Compare Selected</strong> to see deltas and overlaid equity curves here.
-                    </p>
+                  <div className="glass-panel compare-empty-premium" style={{ height: '100%' }}>
+                    <div className="compare-empty-premium__icon">
+                      <GitCompare size={28} color="var(--accent-indigo)" />
+                    </div>
+                    <div className="compare-empty-premium__title">Comparison Workspace</div>
+                    <div className="compare-empty-premium__desc">
+                      Visualize performance deltas, overlaid equity curves, and identify winning strategies across runs.
+                    </div>
+                    <div className="compare-empty-premium__steps">
+                      <div className="compare-empty-premium__step"><span className="compare-empty-premium__step-num">1</span> Select runs</div>
+                      <div className="compare-empty-premium__step"><span className="compare-empty-premium__step-num">2</span> Compare</div>
+                      <div className="compare-empty-premium__step"><span className="compare-empty-premium__step-num">3</span> Analyze</div>
+                    </div>
                   </div>
                 )}
                 {comparisonData && (
-                  <div className="animate-fade-in">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '8px' }}>
-                      <h2 style={{ margin: 0 }}>Comparison Results</h2>
-                      <div style={{ display: 'flex', gap: '8px' }}>
+                  <div className="compare-results-enter">
+                    <div className="compare-header">
+                      <div className="compare-header__title">
+                        <h2 style={{ margin: 0 }}>Comparison Results</h2>
+                        <span className="compare-selection-count">{comparisonData.executions.length} runs</span>
+                      </div>
+                      <div className="compare-header__exports">
                         <button type="button" className="btn-export-purple" onClick={exportComparison}>Export CSV</button>
                         <button type="button" className="btn-export-green" onClick={exportComparisonXlsx}>Export Excel</button>
                       </div>
                     </div>
+
+                    {compareWinners && (
+                      <div className="compare-kpi-strip">
+                        <div className="compare-kpi-card">
+                          <div className="compare-kpi-card__icon compare-kpi-card__icon--gold">🏆</div>
+                          <div className="compare-kpi-card__text">
+                            <span className="compare-kpi-card__label">Best Return</span>
+                            <span className="compare-kpi-card__value">Run #{compareWinners.bestReturn.id} — {compareWinners.bestReturn.metrics?.total_return}%</span>
+                          </div>
+                        </div>
+                        <div className="compare-kpi-card">
+                          <div className="compare-kpi-card__icon compare-kpi-card__icon--blue">📊</div>
+                          <div className="compare-kpi-card__text">
+                            <span className="compare-kpi-card__label">Best Sharpe</span>
+                            <span className="compare-kpi-card__value">Run #{compareWinners.bestSharpe.id} — {compareWinners.bestSharpe.metrics?.sharpe_ratio}</span>
+                          </div>
+                        </div>
+                        <div className="compare-kpi-card">
+                          <div className="compare-kpi-card__icon compare-kpi-card__icon--green">🛡️</div>
+                          <div className="compare-kpi-card__text">
+                            <span className="compare-kpi-card__label">Lowest Drawdown</span>
+                            <span className="compare-kpi-card__value">Run #{compareWinners.lowestDD.id} — {compareWinners.lowestDD.metrics?.max_drawdown}%</span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                     
-                    <div className="glass-panel" style={{ marginBottom: '24px' }}>
-                      <h3 style={{ marginBottom: '16px' }}>Delta Metrics (vs Base Run #{comparisonData.executions[0].id})</h3>
-                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.875rem' }}>
+                    <div className="glass-panel" style={{ marginBottom: '24px', overflowX: 'auto' }}>
+                      <div className="compare-chart-title">
+                        <span className="compare-chart-title__dot"></span>
+                        Delta Metrics (vs Base Run #{comparisonData.executions[0].id})
+                      </div>
+                      <table className="compare-table">
                         <thead>
-                          <tr style={{ borderBottom: '1px solid var(--border-glass)', textAlign: 'left' }}>
-                            <th style={{ padding: '8px' }}>Run ID</th>
-                            <th style={{ padding: '8px' }}>Return (%)</th>
-                            <th style={{ padding: '8px' }}>Δ Ret</th>
-                            <th style={{ padding: '8px' }}>Δ Ret %</th>
-                            <th style={{ padding: '8px' }}>Sharpe</th>
-                            <th style={{ padding: '8px' }}>Δ Sh</th>
-                            <th style={{ padding: '8px' }}>Win%</th>
-                            <th style={{ padding: '8px' }}>Δ Win</th>
-                            <th style={{ padding: '8px' }}>DD</th>
-                            <th style={{ padding: '8px' }}>Δ DD</th>
+                          <tr>
+                            <th>Run ID</th>
+                            <th>Return (%)</th>
+                            <th>Δ Ret</th>
+                            <th>Δ Ret %</th>
+                            <th>Sharpe</th>
+                            <th>Δ Sharpe</th>
+                            <th>Win%</th>
+                            <th>Δ Win</th>
+                            <th>DD</th>
+                            <th>Δ DD</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {comparisonData.executions.map(ex => (
-                            <tr key={ex.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-                              <td style={{ padding: '8px', fontWeight: 'bold' }}>#{ex.id}</td>
-                              <td style={{ padding: '8px' }}>{ex.metrics.total_return}</td>
-                              <td style={{ padding: '8px', color: ex.deltas ? (ex.deltas.total_return >= 0 ? 'var(--accent-green)' : 'var(--accent-red)') : 'var(--text-secondary)' }}>
-                                {ex.deltas ? (ex.deltas.total_return > 0 ? `+${ex.deltas.total_return}` : ex.deltas.total_return) : 'BASE'}
-                              </td>
-                              <td style={{ padding: '8px', fontSize: '11px' }}>{ex.deltas_pct ? `${ex.deltas_pct.total_return}%` : '—'}</td>
-                              <td style={{ padding: '8px' }}>{ex.metrics.sharpe_ratio}</td>
-                              <td style={{ padding: '8px', color: ex.deltas ? (ex.deltas.sharpe_ratio >= 0 ? 'var(--accent-green)' : 'var(--accent-red)') : 'var(--text-secondary)' }}>
-                                {ex.deltas ? (ex.deltas.sharpe_ratio > 0 ? `+${ex.deltas.sharpe_ratio}` : ex.deltas.sharpe_ratio) : 'BASE'}
-                              </td>
-                              <td style={{ padding: '8px' }}>{ex.metrics.win_rate}</td>
-                              <td style={{ padding: '8px', fontSize: '11px' }}>{ex.deltas ? ex.deltas.win_rate : '—'}</td>
-                              <td style={{ padding: '8px' }}>{ex.metrics.max_drawdown}</td>
-                              <td style={{ padding: '8px', color: ex.deltas ? (ex.deltas.max_drawdown <= 0 ? 'var(--accent-green)' : 'var(--accent-red)') : 'var(--text-secondary)' }}>
-                                {ex.deltas ? (ex.deltas.max_drawdown > 0 ? `+${ex.deltas.max_drawdown}` : ex.deltas.max_drawdown) : 'BASE'}
-                              </td>
-                            </tr>
-                          ))}
+                          {comparisonData.executions.map(ex => {
+                            const isBase = !ex.deltas;
+                            const renderDelta = (val, invertColor = false) => {
+                              if (isBase) return <span className="delta-pill delta-pill--neutral">—</span>;
+                              if (val == null) return <span className="delta-pill delta-pill--neutral">—</span>;
+                              const num = Number(val);
+                              const isPos = invertColor ? num <= 0 : num >= 0;
+                              return (
+                                <span className={`delta-pill ${isPos ? 'delta-pill--positive' : 'delta-pill--negative'}`}>
+                                  <span className="delta-pill__arrow">{num > 0 ? '▲' : num < 0 ? '▼' : ''}</span>
+                                  {num > 0 ? `+${val}` : val}
+                                </span>
+                              );
+                            };
+                            return (
+                              <tr key={ex.id} className={isBase ? 'compare-table__row--base' : ''}>
+                                <td style={{ fontWeight: 700 }}>#{ex.id}</td>
+                                <td>{ex.metrics.total_return}</td>
+                                <td>{renderDelta(ex.deltas?.total_return)}</td>
+                                <td>{ex.deltas_pct ? <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>{ex.deltas_pct.total_return}%</span> : <span className="delta-pill delta-pill--neutral">—</span>}</td>
+                                <td>{ex.metrics.sharpe_ratio}</td>
+                                <td>{renderDelta(ex.deltas?.sharpe_ratio)}</td>
+                                <td>{ex.metrics.win_rate}</td>
+                                <td>{renderDelta(ex.deltas?.win_rate)}</td>
+                                <td>{ex.metrics.max_drawdown}</td>
+                                <td>{renderDelta(ex.deltas?.max_drawdown, true)}</td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
 
                     {compareBarData.length > 0 && (
-                      <div className="glass-panel" style={{ marginBottom: '24px' }}>
-                        <h3 style={{ marginBottom: '16px' }}>Discrete metrics by run</h3>
+                      <div className="glass-panel compare-chart-panel" style={{ marginBottom: '24px' }}>
+                        <div className="compare-chart-title">
+                          <span className="compare-chart-title__dot"></span>
+                          Discrete Metrics by Run
+                        </div>
                         <div style={{ width: '100%', height: 300 }}>
                           <ResponsiveContainer>
-                            <BarChart data={compareBarData}>
+                            <BarChart data={compareBarData} barCategoryGap="20%">
                               <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-                              <XAxis dataKey="label" stroke="var(--text-secondary)" tick={{ fontSize: 11 }} />
-                              <YAxis yAxisId="left" stroke="var(--text-secondary)" tick={{ fontSize: 11 }} />
-                              <YAxis yAxisId="right" orientation="right" stroke="var(--text-secondary)" tick={{ fontSize: 11 }} />
-                              <Tooltip contentStyle={{ backgroundColor: 'var(--bg-secondary)', border: '1px solid var(--border-glass)' }} />
+                              <XAxis dataKey="label" stroke="var(--text-secondary)" tick={{ fontSize: 12 }} />
+                              <YAxis yAxisId="left" stroke="var(--text-secondary)" tick={{ fontSize: 12 }} />
+                              <YAxis yAxisId="right" orientation="right" stroke="var(--text-secondary)" tick={{ fontSize: 12 }} />
+                              <Tooltip
+                                contentStyle={{ backgroundColor: 'rgba(18, 20, 28, 0.95)', border: '1px solid var(--border-glass)', borderRadius: '10px', backdropFilter: 'blur(8px)' }}
+                                cursor={{ fill: 'rgba(99, 102, 241, 0.06)' }}
+                              />
                               <Legend />
-                              <Bar yAxisId="left" dataKey="total_return" name="Total return (%)" fill="var(--accent-indigo)" />
-                              <Bar yAxisId="right" dataKey="win_rate" name="Win rate (%)" fill="var(--accent-green)" />
+                              <Bar yAxisId="left" dataKey="total_return" name="Total return (%)" fill="var(--accent-indigo)" radius={[4, 4, 0, 0]} />
+                              <Bar yAxisId="right" dataKey="win_rate" name="Win rate (%)" fill="var(--accent-green)" radius={[4, 4, 0, 0]} />
                             </BarChart>
                           </ResponsiveContainer>
                         </div>
                       </div>
                     )}
                     
-                    <div className="glass-panel">
-                      <h3 style={{ marginBottom: '16px' }}>Overlaid Equity Curves</h3>
+                    <div className="glass-panel compare-chart-panel">
+                      <div className="compare-chart-title">
+                        <span className="compare-chart-title__dot"></span>
+                        Overlaid Equity Curves
+                      </div>
                       <div style={{ width: '100%', height: 400 }}>
                         <ResponsiveContainer>
                           <LineChart>
                             <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
                             <XAxis dataKey="timestamp" type="category" allowDuplicatedCategory={false} stroke="var(--text-secondary)" tick={{fontSize: 12}} />
                             <YAxis stroke="var(--text-secondary)" domain={['auto', 'auto']} tick={{fontSize: 12}} />
-                            <Tooltip contentStyle={{ backgroundColor: 'var(--bg-secondary)', border: '1px solid var(--border-glass)' }} />
+                            <Tooltip
+                              contentStyle={{ backgroundColor: 'rgba(18, 20, 28, 0.95)', border: '1px solid var(--border-glass)', borderRadius: '10px', backdropFilter: 'blur(8px)' }}
+                            />
                             <Legend />
                             {comparisonData.curves.map((curve_obj, idx) => {
                                const colors = ['#8b5cf6', '#10b981', '#3b82f6', '#f59e0b', '#ef4444'];
@@ -1212,9 +1404,11 @@ export default function App() {
                                    type="monotone" 
                                    dataKey="equity" 
                                    stroke={colors[idx % colors.length]} 
-                                   strokeWidth={2} 
+                                   strokeWidth={2.5} 
                                    dot={false} 
-                                   name={`Run #${curve_obj.id}`} 
+                                   name={`Run #${curve_obj.id}`}
+                                   animationDuration={800}
+                                   animationBegin={idx * 200}
                                  />
                                );
                             })}
@@ -1592,7 +1786,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={generateAiStrategy}
+                  onClick={() => setAiGenerateModalOpen(true)}
                   disabled={isAiGeneratingStrategy}
                   style={{
                     flex: '0 0 auto',
@@ -1792,8 +1986,19 @@ export default function App() {
 
               {datasetDateBounds.min && datasetDateBounds.max && (
                 <div className="date-range-badge">
-                  📅 Available range: <strong>{datasetDateBounds.min}</strong> → <strong>{datasetDateBounds.max}</strong>
-                  {datasetPreviewRowCount != null && <span className="badge-candles">({datasetPreviewRowCount} candles)</span>}
+                  <span>
+                    📅 Available range: <strong>{datasetDateBounds.min}</strong> → <strong>{datasetDateBounds.max}</strong>
+                    {datasetPreviewRowCount != null && <span className="badge-candles"> ({datasetPreviewRowCount} candles)</span>}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary date-range-badge__reset"
+                    onClick={resetBacktestDateRange}
+                    disabled={isFullBacktestDateRange || datasetPreviewLoading}
+                    title="Restablecer fechas al rango completo del dataset"
+                  >
+                    Full range
+                  </button>
                 </div>
               )}
 
@@ -2041,6 +2246,165 @@ export default function App() {
         )}
       </main>
       </div>
+
+      {aiGenerateModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ai-generate-title"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: '24px',
+          }}
+          onClick={() => setAiGenerateModalOpen(false)}
+        >
+          <div
+            className="glass-panel"
+            style={{ maxWidth: '520px', width: '100%', padding: '24px', maxHeight: '90vh', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="ai-generate-title" style={{ marginTop: 0 }}>
+              Generate AI Strategy
+            </h3>
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem', marginBottom: '16px' }}>
+              Describe your idea for a focused strategy, or leave blank for a generic one.
+            </p>
+            <div className="input-group">
+              <label>Strategy brief</label>
+              <textarea
+                value={aiStrategyBrief}
+                onChange={(e) => setAiStrategyBrief(e.target.value)}
+                placeholder="e.g. Mean reversion for BTC on 1H bars from 2023–2024"
+                rows={4}
+                autoFocus
+                style={{
+                  width: '100%',
+                  background: '#1e1e24',
+                  color: '#fff',
+                  border: '1px solid var(--border-glass)',
+                  borderRadius: '8px',
+                  padding: '10px 12px',
+                  resize: 'vertical',
+                  fontFamily: 'inherit',
+                }}
+              />
+            </div>
+            {aiHasStructuredWithoutBrief && (
+              <p style={{ color: 'var(--accent-indigo)', fontSize: '0.8rem', margin: '0 0 12px' }}>
+                Structured fields will still tailor the strategy even without a brief.
+              </p>
+            )}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+              <div className="input-group" style={{ marginBottom: 0 }}>
+                <label>Strategy family</label>
+                <select
+                  value={aiStrategyFamily}
+                  onChange={(e) => setAiStrategyFamily(e.target.value)}
+                  style={{ width: '100%' }}
+                >
+                  <option value="auto">Auto</option>
+                  <option value="mean_reversion">Mean reversion</option>
+                  <option value="trend">Trend</option>
+                  <option value="momentum">Momentum</option>
+                  <option value="breakout">Breakout</option>
+                </select>
+              </div>
+              <div className="input-group" style={{ marginBottom: 0 }}>
+                <label>Timeframe</label>
+                <input
+                  type="text"
+                  placeholder="e.g. 1H"
+                  value={aiStrategyTimeframe}
+                  onChange={(e) => setAiStrategyTimeframe(e.target.value)}
+                  style={{
+                    width: '100%',
+                    background: '#1e1e24',
+                    color: '#fff',
+                    border: '1px solid var(--border-glass)',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                  }}
+                />
+              </div>
+            </div>
+            <div className="input-group" style={{ marginTop: '12px' }}>
+              <label>Ticker (optional)</label>
+              <input
+                type="text"
+                placeholder="e.g. BTC"
+                value={aiStrategyTicker}
+                onChange={(e) => setAiStrategyTicker(e.target.value)}
+                disabled={aiUseBacktestContext && !!inferTickerFromCacheName(selectedCacheFile)}
+                style={{
+                  width: '100%',
+                  background: '#1e1e24',
+                  color: '#fff',
+                  border: '1px solid var(--border-glass)',
+                  borderRadius: '8px',
+                  padding: '10px 12px',
+                }}
+              />
+            </div>
+            <div className="input-group">
+              <label>Market regime (optional)</label>
+              <input
+                type="text"
+                placeholder="e.g. high volatility, ranging"
+                value={aiStrategyRegime}
+                onChange={(e) => setAiStrategyRegime(e.target.value)}
+                style={{
+                  width: '100%',
+                  background: '#1e1e24',
+                  color: '#fff',
+                  border: '1px solid var(--border-glass)',
+                  borderRadius: '8px',
+                  padding: '10px 12px',
+                }}
+              />
+            </div>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                cursor: 'pointer',
+                fontSize: '0.875rem',
+                marginBottom: '16px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={aiUseBacktestContext}
+                onChange={(e) => setAiUseBacktestContext(e.target.checked)}
+              />
+              Use dataset from Backtest tab
+              {aiUseBacktestContext && selectedCacheFile && (
+                <span style={{ color: 'var(--text-secondary)' }}>({selectedCacheFile})</span>
+              )}
+            </label>
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end' }}>
+              <button type="button" className="btn-secondary" onClick={() => setAiGenerateModalOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-primary--compact"
+                onClick={submitAiStrategyGeneration}
+                disabled={isAiGeneratingStrategy}
+              >
+                Generate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {saveStrategyModalOpen && (
         <div

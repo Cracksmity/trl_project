@@ -1,0 +1,29 @@
+Design a trading strategy for the Trading Research Lab backtester.
+
+## Research brief
+{{ brief }}
+
+## Target market context
+{% if ticker %}- Instrument: {{ ticker }}
+{% endif %}{% if timeframe %}- Bar timeframe: {{ timeframe }}
+{% endif %}{% if start_date or end_date %}- Evaluation window: {{ start_date | default('dataset start') }} → {{ end_date | default('dataset end') }}
+{% endif %}{% if market_regime %}- Market conditions: {{ market_regime }}
+{% endif %}{% if strategy_family != 'auto' %}- Preferred family: {{ strategy_family }}
+{% endif %}{% if risk_notes %}- Risk notes: {{ risk_notes }}
+{% endif %}
+{% if dataset_stats %}
+## Dataset facts (use for parameter scale, not for imports)
+- Rows: {{ dataset_stats.row_count }}
+- Calendar range: {{ dataset_stats.min_date }} .. {{ dataset_stats.max_date }}
+{% if dataset_stats.median_bar_seconds %}- Median bar spacing: {{ dataset_stats.median_bar_seconds }}s
+{% endif %}
+{% endif %}
+## Implementation notes
+- Choose __init__ signature (a) short_window/long_window OR (b) rsi_period based on the family above.
+- Hardcode non-optimizable thresholds inside generate_signals.
+- Name the class descriptively (PascalCase, suffix Strategy).
+
+{% if few_shot_code %}
+## Style reference (match structure, do not copy logic verbatim)
+{{ few_shot_code }}
+{% endif %}

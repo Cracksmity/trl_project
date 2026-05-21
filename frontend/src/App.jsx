@@ -13,6 +13,24 @@ import WorkspaceSettingsDrawer from './components/WorkspaceSettingsDrawer';
 const API_BASE = import.meta.env.VITE_API_URL ?? '';
 const apiUrl = (path) => `${API_BASE}${path}`;
 
+function CyclingMessages({ messages, interval = 3000 }) {
+  const [index, setIndex] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setIndex((prev) => (prev + 1) % messages.length);
+    }, interval);
+    return () => clearInterval(timer);
+  }, [messages, interval]);
+  return <span className="cycling-messages">{messages[index]}</span>;
+}
+
+const AI_OPENAI_MODEL_OPTIONS = [
+  { value: 'gpt-5.5', label: 'GPT-5.5 (Most Capable)' },
+  { value: 'o3', label: 'o3 (Reasoning & Complex Logic)' },
+  { value: 'gpt-4o-mini', label: 'GPT-4o-mini (Fast & Efficient)' },
+];
+const AI_MODEL_KACHING_VALUE = 'gpt-5.5';
+
 const CUSTOM_STRATEGIES_STORAGE_KEY = 'trl_lab_custom_strategies_v1';
 
 function readCustomStrategiesFromStorage() {
@@ -210,6 +228,7 @@ export default function App() {
   const [isAiGeneratingStrategy, setIsAiGeneratingStrategy] = useState(false);
   const [aiGeneratedStrategyName, setAiGeneratedStrategyName] = useState('');
   const [aiGenerateModalOpen, setAiGenerateModalOpen] = useState(false);
+  const [aiOpenAiModel, setAiOpenAiModel] = useState('gpt-5.5');
   const [aiStrategyBrief, setAiStrategyBrief] = useState('');
   const [aiStrategyFamily, setAiStrategyFamily] = useState('auto');
   const [aiStrategyTimeframe, setAiStrategyTimeframe] = useState('');
@@ -957,8 +976,21 @@ export default function App() {
     return m ? m[1].toUpperCase() : '';
   };
 
+  const handleAiOpenAiModelChange = (e) => {
+    const next = e.target.value;
+    setAiOpenAiModel(next);
+    if (next === AI_MODEL_KACHING_VALUE) {
+      try {
+        const playPromise = new Audio('/sounds/kaching.mp3').play();
+        if (playPromise?.catch) playPromise.catch(() => {});
+      } catch {
+        // Autoplay blocked or Audio unsupported
+      }
+    }
+  };
+
   const buildAiStrategyPayload = () => {
-    const payload = {};
+    const payload = { model: aiOpenAiModel };
     const brief = aiStrategyBrief.trim();
     if (brief) payload.brief = brief;
     if (aiStrategyFamily && aiStrategyFamily !== 'auto') {
@@ -992,7 +1024,6 @@ export default function App() {
       aiStrategyTicker.trim());
 
   const submitAiStrategyGeneration = async () => {
-    setAiGenerateModalOpen(false);
     setIsAiGeneratingStrategy(true);
     try {
       const response = await axios.post(
@@ -1009,6 +1040,7 @@ export default function App() {
       setStrategyCode(cleaned);
       setSelectedTemplate('');
       setAiGeneratedStrategyName(typeof data.class_name === 'string' ? data.class_name : '');
+      setAiGenerateModalOpen(false);
     } catch (err) {
       showApiError(err, 'AI Strategy');
     } finally {
@@ -2135,7 +2167,14 @@ export default function App() {
                   }}
                 >
                   <div className="loader" />
-                  <span style={{ color: '#e2e8f0', fontWeight: 600 }}>Generating strategy…</span>
+                  <span style={{ color: '#e2e8f0', fontWeight: 600 }}>
+                    <CyclingMessages messages={[
+                      "Connecting to AI model...",
+                      "Designing trading logic...",
+                      "Writing Python code...",
+                      "Almost done..."
+                    ]} interval={3000} />
+                  </span>
                 </div>
               )}
             </div>
@@ -2527,7 +2566,21 @@ export default function App() {
                   style={{ width: '100%' }}
                 >
                   {isLoading ? (
-                    <><div className="loader"></div> Processing Pipeline...</>
+                    isOptimizationExecutionMode(mode) ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', padding: '4px 0' }}>
+                        <div className="loader"></div>
+                        <div style={{ fontSize: '13px', fontWeight: 'normal', opacity: 0.9 }}>
+                          <CyclingMessages messages={[
+                            "Initializing backtest engine...",
+                            "Running optimization simulations...",
+                            "Crunching numbers...",
+                            "Finalizing results..."
+                          ]} interval={3000} />
+                        </div>
+                      </div>
+                    ) : (
+                      <><div className="loader"></div> Processing Pipeline...</>
+                    )
                   ) : (
                     'Launch Backtest Engine 🚀'
                   )}
@@ -2577,7 +2630,9 @@ export default function App() {
             zIndex: 1000,
             padding: '24px',
           }}
-          onClick={() => setAiGenerateModalOpen(false)}
+          onClick={() => {
+            if (!isAiGeneratingStrategy) setAiGenerateModalOpen(false);
+          }}
         >
           <div
             className="glass-panel"
@@ -2590,6 +2645,22 @@ export default function App() {
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem', marginBottom: '16px' }}>
               Describe your idea for a focused strategy, or leave blank for a generic one.
             </p>
+            <div className="input-group">
+              <label htmlFor="ai-openai-model">AI model</label>
+              <select
+                id="ai-openai-model"
+                value={aiOpenAiModel}
+                onChange={handleAiOpenAiModelChange}
+                disabled={isAiGeneratingStrategy}
+                style={{ width: '100%' }}
+              >
+                {AI_OPENAI_MODEL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="input-group">
               <label>Strategy brief</label>
               <textarea
@@ -2704,18 +2775,33 @@ export default function App() {
                 <span style={{ color: 'var(--text-secondary)' }}>({selectedCacheFile})</span>
               )}
             </label>
-            <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end' }}>
-              <button type="button" className="btn-secondary" onClick={() => setAiGenerateModalOpen(false)}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn-primary btn-primary--compact"
-                onClick={submitAiStrategyGeneration}
-                disabled={isAiGeneratingStrategy}
-              >
-                Generate
-              </button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end' }}>
+                <button type="button" className="btn-secondary" onClick={() => setAiGenerateModalOpen(false)} disabled={isAiGeneratingStrategy}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-primary--compact"
+                  onClick={submitAiStrategyGeneration}
+                  disabled={isAiGeneratingStrategy}
+                >
+                  Generate
+                </button>
+              </div>
+              {isAiGeneratingStrategy && (
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', padding: '8px 0' }}>
+                  <div className="loader" style={{ width: '24px', height: '24px', borderWidth: '3px' }} />
+                  <span style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
+                    <CyclingMessages messages={[
+                      "Connecting to AI model...",
+                      "Designing trading logic...",
+                      "Writing Python code...",
+                      "Almost done..."
+                    ]} interval={3000} />
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </div>

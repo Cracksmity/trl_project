@@ -614,7 +614,7 @@ def generate_ai_strategy(req: GenerateAiStrategyRequest):
             },
         )
 
-    model = os.getenv("OPENAI_MODEL", "gpt-5.5")
+    model = (req.model or os.getenv("OPENAI_MODEL") or "gpt-5.5").strip()
     prompt_mode = resolve_mode(req)
     messages = build_chat_messages(req)
 

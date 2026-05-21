@@ -128,3 +128,13 @@ def test_prompt_builder_omits_empty_optional_sections():
 def test_ticker_normalized_uppercase():
     req = GenerateAiStrategyRequest(ticker="btc")
     assert req.ticker == "BTC"
+
+
+def test_model_accepts_allowed_values():
+    req = GenerateAiStrategyRequest(model="o3")
+    assert req.model == "o3"
+
+
+def test_model_validation_rejects_invalid():
+    with pytest.raises(ValueError, match="model"):
+        GenerateAiStrategyRequest(model="gpt-4")

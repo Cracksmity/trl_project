@@ -25,6 +25,7 @@ DEFAULT_GENERIC_USER_PROMPT = (
 )
 
 STRATEGY_FAMILY_VALUES = ("auto", "mean_reversion", "trend", "momentum", "breakout")
+OPENAI_MODEL_VALUES = ("gpt-5.5", "o3", "gpt-4o-mini")
 TIMEFRAME_PATTERN = re.compile(
     r"^(?:\d+[mM]|\d+[hH]|\d+[dD]|1H|4H|1D|15M|5M|1M)$"
 )
@@ -63,6 +64,19 @@ class GenerateAiStrategyRequest(BaseModel):
     risk_notes: Optional[str] = None
     cache_file: Optional[str] = None
     include_few_shot: bool = True
+    model: Optional[str] = Field(default=None, description="OpenAI chat model id")
+
+    @field_validator("model")
+    @classmethod
+    def validate_model(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        v = str(v).strip()
+        if v not in OPENAI_MODEL_VALUES:
+            raise ValueError(
+                f"model must be one of {OPENAI_MODEL_VALUES}, got {v!r}"
+            )
+        return v
 
     @field_validator("strategy_family")
     @classmethod

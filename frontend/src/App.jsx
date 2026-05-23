@@ -30,6 +30,28 @@ const AI_OPENAI_MODEL_OPTIONS = [
   { value: 'gpt-4o-mini', label: 'GPT-4o-mini (Fast & Efficient)' },
 ];
 const AI_MODEL_KACHING_VALUE = 'gpt-5.5';
+const KACHING_AUDIO_SRC = `${import.meta.env.BASE_URL}sounds/kaching.mp3`;
+
+let kachingAudioCache = null;
+
+function playKachingSound() {
+  try {
+    if (!kachingAudioCache) {
+      kachingAudioCache = new Audio(KACHING_AUDIO_SRC);
+      kachingAudioCache.preload = 'auto';
+    }
+    kachingAudioCache.pause();
+    kachingAudioCache.currentTime = 0;
+    const playPromise = kachingAudioCache.play();
+    if (playPromise?.catch) {
+      playPromise.catch((err) => {
+        console.warn('Ka-ching audio failed to play:', err);
+      });
+    }
+  } catch (err) {
+    console.warn('Ka-ching audio unavailable:', err);
+  }
+}
 
 const CUSTOM_STRATEGIES_STORAGE_KEY = 'trl_lab_custom_strategies_v1';
 
@@ -292,7 +314,7 @@ export default function App() {
   const [ingestMaxCloseJumpPct, setIngestMaxCloseJumpPct] = useState(1);
   const [ingestUseCache, setIngestUseCache] = useState(true);
   const [ingestStrictTimestamps, setIngestStrictTimestamps] = useState(false);
-  const [ingestFile, setIngestFile] = useState(null);
+  const [ingestFiles, setIngestFiles] = useState([]);
   const [ingestResult, setIngestResult] = useState(null);
   const [isIngesting, setIsIngesting] = useState(false);
   
@@ -903,6 +925,11 @@ export default function App() {
       setError('Please enter a ticker symbol.');
       return;
     }
+    if (ingestSourceType === 'LOCAL_CSV' && ingestFiles.length === 0) {
+      setErrorTitle('Data ingestion');
+      setError('Please select at least one CSV file.');
+      return;
+    }
     setIsIngesting(true);
     setError(null);
     setErrorTitle('Error');
@@ -916,8 +943,8 @@ export default function App() {
     formData.append('use_cache', String(ingestUseCache));
     formData.append('fail_on_irregular_intervals', String(ingestStrictTimestamps));
 
-    if (ingestSourceType === 'LOCAL_CSV' && ingestFile) {
-      formData.append('file', ingestFile);
+    if (ingestSourceType === 'LOCAL_CSV') {
+      ingestFiles.forEach((f) => formData.append('files', f));
     }
 
     try {
@@ -976,16 +1003,35 @@ export default function App() {
     return m ? m[1].toUpperCase() : '';
   };
 
+  useEffect(() => {
+    if (!aiGenerateModalOpen) return;
+    try {
+      if (!kachingAudioCache) {
+        kachingAudioCache = new Audio(KACHING_AUDIO_SRC);
+        kachingAudioCache.preload = 'auto';
+      }
+      kachingAudioCache.load();
+    } catch {
+      // ignore preload errors
+    }
+  }, [aiGenerateModalOpen]);
+
   const handleAiOpenAiModelChange = (e) => {
     const next = e.target.value;
     setAiOpenAiModel(next);
     if (next === AI_MODEL_KACHING_VALUE) {
-      try {
-        const playPromise = new Audio('/sounds/kaching.mp3').play();
-        if (playPromise?.catch) playPromise.catch(() => {});
-      } catch {
-        // Autoplay blocked or Audio unsupported
-      }
+      playKachingSound();
+    }
+  };
+
+  const handleAiModelSelectMouseDown = (e) => {
+    const option = e.target;
+    if (
+      option?.tagName === 'OPTION' &&
+      option.value === AI_MODEL_KACHING_VALUE &&
+      aiOpenAiModel === AI_MODEL_KACHING_VALUE
+    ) {
+      playKachingSound();
     }
   };
 
@@ -1099,6 +1145,35 @@ export default function App() {
     const name = (f.name || '').toLowerCase();
     if (f.type === 'text/csv' || name.endsWith('.csv')) return true;
     return false;
+  };
+
+  const ingestFileKey = (f) => `${f.name}-${f.size}-${f.lastModified}`;
+
+  const addIngestCsvFiles = (fileList) => {
+    if (!fileList?.length) return;
+    const incoming = Array.from(fileList).filter(pickCsvFile);
+    if (!incoming.length) return;
+    setIngestFiles((prev) => {
+      const keys = new Set(prev.map(ingestFileKey));
+      const next = [...prev];
+      for (const f of incoming) {
+        const key = ingestFileKey(f);
+        if (!keys.has(key)) {
+          keys.add(key);
+          next.push(f);
+        }
+      }
+      return next;
+    });
+  };
+
+  const removeIngestFile = (index) => {
+    setIngestFiles((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const clearIngestFiles = () => {
+    setIngestFiles([]);
+    if (ingestFileRef.current) ingestFileRef.current.value = '';
   };
 
   return (
@@ -1273,17 +1348,17 @@ export default function App() {
                     ref={ingestFileRef}
                     type="file"
                     accept=".csv"
+                    multiple
                     style={{ display: 'none' }}
                     onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f && pickCsvFile(f)) setIngestFile(f);
+                      addIngestCsvFiles(e.target.files);
                       e.target.value = '';
                     }}
                   />
                   <div
                     role="button"
                     tabIndex={0}
-                    className={`file-dropzone${ingestFile ? ' has-file' : ''}`}
+                    className={`file-dropzone${ingestFiles.length > 0 ? ' has-file' : ''}`}
                     onClick={() => ingestFileRef.current?.click()}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -1298,35 +1373,52 @@ export default function App() {
                     onDrop={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      const f = e.dataTransfer.files?.[0];
-                      if (f && pickCsvFile(f)) setIngestFile(f);
+                      addIngestCsvFiles(e.dataTransfer.files);
                     }}
                   >
-                    {ingestFile ? (
+                    {ingestFiles.length > 0 ? (
                       <>
-                        <span className="file-dropzone__filename">{ingestFile.name}</span>
-                        <span className="file-dropzone__label">{formatFileSize(ingestFile.size)}</span>
+                        <span className="file-dropzone__filename">
+                          {ingestFiles.length} file{ingestFiles.length !== 1 ? 's' : ''} selected
+                        </span>
+                        <span className="file-dropzone__label">Click or drop to add more Binance CSVs</span>
                         <button
                           type="button"
                           className="file-dropzone__remove"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setIngestFile(null);
-                            if (ingestFileRef.current) ingestFileRef.current.value = '';
+                            clearIngestFiles();
                           }}
                         >
-                          Remove
+                          Clear all
                         </button>
                       </>
                     ) : (
                       <>
-                        <span className="file-dropzone__label">Drag and drop a CSV here, or click to browse</span>
+                        <span className="file-dropzone__label">Drag and drop one or more Binance CSVs here, or click to browse</span>
                         <span className="file-dropzone__label" style={{ fontSize: 'var(--text-xs)' }}>
-                          .csv only
+                          Raw headerless .csv exports only
                         </span>
                       </>
                     )}
                   </div>
+                  {ingestFiles.length > 0 && (
+                    <ul className="ingest-file-list">
+                      {ingestFiles.map((f, i) => (
+                        <li key={`${f.name}-${f.size}-${i}`}>
+                          <span className="ingest-file-list__name">{f.name}</span>
+                          <span className="ingest-file-list__size">{formatFileSize(f.size)}</span>
+                          <button
+                            type="button"
+                            className="file-dropzone__remove"
+                            onClick={() => removeIngestFile(i)}
+                          >
+                            Remove
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               ) : (
                 <div className="input-group">
@@ -1375,6 +1467,9 @@ export default function App() {
                   <h4 style={{ color: 'var(--accent-green)', marginTop: 0 }}>Pipeline Successful!</h4>
                   <ul style={{ margin: 0, paddingLeft: '20px', color: 'var(--text-secondary)' }}>
                     <li>Ticker: {ingestResult.ticker}</li>
+                    {ingestResult.files_merged != null && (
+                      <li>CSV files merged: {ingestResult.files_merged}</li>
+                    )}
                     <li>Raw Rows Extracted: {ingestResult.initial_rows}</li>
                     <li>Clean Rows Stored: {ingestResult.cleaned_rows}</li>
                     <li>Optimized Parquet Cache Generated: {ingestResult.cache_generated ? 'Yes' : 'No'}</li>
@@ -2651,6 +2746,7 @@ export default function App() {
                 id="ai-openai-model"
                 value={aiOpenAiModel}
                 onChange={handleAiOpenAiModelChange}
+                onMouseDown={handleAiModelSelectMouseDown}
                 disabled={isAiGeneratingStrategy}
                 style={{ width: '100%' }}
               >

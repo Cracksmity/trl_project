@@ -557,6 +557,36 @@ button.btn-danger:hover {
   color: #f87171;
 }
 
+.ingest-file-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ingest-file-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.ingest-file-list__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.ingest-file-list__size {
+  flex-shrink: 0;
+}
+
 /* ===== Section dividers for Backtest Hub ===== */
 .form-section-title {
   font-family: 'Outfit', sans-serif;

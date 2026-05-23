@@ -2,6 +2,7 @@ import ast
 import html
 import os
 import re
+import uuid
 import csv
 import json
 import logging
@@ -146,7 +147,7 @@ from core.ai_strategy_prompt import (
 from core.comparison_payload import build_comparison_payload
 from core.dataset_preview import build_dataset_preview_payload, normalize_raw_csv_before_datahandler
 from core.data_handler import DataHandler
-from core.ingestion import IngestionPipeline
+from core.ingestion import IngestionPipeline, merge_binance_csv_paths
 from core.engine import BacktestEngine
 from core.optimizer import RandomSearchOptimizer, GridSearchOptimizer, GeneticAlgorithmOptimizer
 from core.report_generator import ReportGenerator
@@ -155,7 +156,7 @@ from strategies.predefined_strategies import get_predefined_strategy_templates
 from db.models import setup_database, Backtest, Trade, PerformanceMetrics
 from sqlalchemy.orm import Session
 
-from openai import OpenAI
+from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 
 logger = logging.getLogger("trl")
 
@@ -565,7 +566,108 @@ def _validate_ai_strategy_compat(code: str) -> Tuple[Optional[str], Optional[str
             "Generated strategy must accept either (short_window, long_window) or (rsi_period). "
             "Click Generate AI Strategy again."
         )
+    if not strategy_class.name.endswith("Strategy"):
+        return None, (
+            f"Generated class name '{strategy_class.name}' must end with 'Strategy'. "
+            "Click Generate AI Strategy again."
+        )
     return strategy_class.name, None
+
+
+MAX_AI_STRATEGY_RETRIES = 3
+
+
+def _ast_repair_user_message(compat_error: str) -> str:
+    return (
+        f"Your previous generated code failed AST validation with this error: {compat_error}. "
+        "Please rewrite the code to fix this specific issue, ensuring you strictly follow "
+        "the parameter whitelist and class structure rules."
+    )
+
+
+def _generate_ai_strategy_with_repair(
+    client: OpenAI,
+    model: str,
+    messages: List[Dict[str, str]],
+) -> Dict[str, Any]:
+    """
+    Run up to MAX_AI_STRATEGY_RETRIES OpenAI completions with AST-guided repair messages.
+    Returns a dict with success, and on success: code, class_name, attempts.
+    On failure: error, attempts, and optionally code from the last attempt.
+    """
+    messages = list(messages)
+    last_code: Optional[str] = None
+    last_error: Optional[str] = None
+
+    for attempt in range(1, MAX_AI_STRATEGY_RETRIES + 1):
+        try:
+            completion = client.chat.completions.create(
+                model=model,
+                messages=messages,
+            )
+            raw = completion.choices[0].message.content
+        except RateLimitError as e:
+            return {
+                "success": False,
+                "error": f"OpenAI rate limit: {e}",
+                "attempts": attempt,
+            }
+        except (APITimeoutError, APIConnectionError) as e:
+            return {
+                "success": False,
+                "error": f"OpenAI connection error: {e}",
+                "attempts": attempt,
+            }
+        except Exception as e:
+            logger.exception("generate_ai_strategy OpenAI call failed: %s", e)
+            return {
+                "success": False,
+                "error": f"OpenAI request failed: {e}",
+                "attempts": attempt,
+            }
+
+        if raw is None or not str(raw).strip():
+            last_error = (
+                "OpenAI returned empty content. Try again or change OPENAI_MODEL."
+            )
+            if attempt < MAX_AI_STRATEGY_RETRIES:
+                messages.append(
+                    {"role": "user", "content": _ast_repair_user_message(last_error)}
+                )
+                continue
+            break
+
+        code = _strip_markdown_code_fences(str(raw))
+        last_code = code
+        class_name, compat_error = _validate_ai_strategy_compat(code)
+        if compat_error is None:
+            return {
+                "success": True,
+                "code": code,
+                "class_name": class_name,
+                "attempts": attempt,
+            }
+
+        last_error = compat_error
+        if attempt < MAX_AI_STRATEGY_RETRIES:
+            messages.append({"role": "assistant", "content": code})
+            messages.append(
+                {"role": "user", "content": _ast_repair_user_message(compat_error)}
+            )
+
+    error_msg = (
+        f"Could not generate a compatible strategy after {MAX_AI_STRATEGY_RETRIES} "
+        f"attempts. Last error: {last_error or 'unknown'}"
+    )
+    result: Dict[str, Any] = {
+        "success": False,
+        "error": error_msg,
+        "attempts": MAX_AI_STRATEGY_RETRIES,
+    }
+    if last_code is not None:
+        result["code"] = last_code
+    return result
+
 
 app = FastAPI(title="Trading Research Lab API")
 
@@ -620,35 +722,32 @@ def generate_ai_strategy(req: GenerateAiStrategyRequest):
 
     try:
         client = OpenAI(api_key=api_key)
-        completion = client.chat.completions.create(
-            model=model,
-            messages=messages,
-        )
-        raw = completion.choices[0].message.content
-        if raw is None or not str(raw).strip():
-            return JSONResponse(
-                content={
-                    "success": False,
-                    "error": "OpenAI returned empty content. Try again or change OPENAI_MODEL.",
-                }
-            )
-        code = _strip_markdown_code_fences(str(raw))
-        class_name, compat_error = _validate_ai_strategy_compat(code)
-        if compat_error:
-            return JSONResponse(content={"success": False, "error": compat_error, "code": code})
-        return JSONResponse(
-            content={
-                "success": True,
-                "code": code,
-                "class_name": class_name,
-                "prompt_mode": prompt_mode,
-            }
-        )
+        outcome = _generate_ai_strategy_with_repair(client, model, messages)
     except Exception as e:
         logger.exception("generate_ai_strategy failed: %s", e)
         return JSONResponse(
             content={"success": False, "error": f"OpenAI request failed: {e}"},
         )
+
+    if outcome["success"]:
+        return JSONResponse(
+            content={
+                "success": True,
+                "code": outcome["code"],
+                "class_name": outcome["class_name"],
+                "prompt_mode": prompt_mode,
+                "attempts": outcome["attempts"],
+            }
+        )
+
+    content: Dict[str, Any] = {
+        "success": False,
+        "error": outcome["error"],
+        "attempts": outcome.get("attempts"),
+    }
+    if outcome.get("code") is not None:
+        content["code"] = outcome["code"]
+    return JSONResponse(content=content)
 
 
 @app.get("/api/caches")
@@ -1306,7 +1405,7 @@ async def run_ingestion(
     max_close_jump_pct: float = Form(1.0),
     use_cache: bool = Form(True),
     fail_on_irregular_intervals: bool = Form(False),
-    file: UploadFile = File(None)
+    files: List[UploadFile] = File(default=[]),
 ):
     try:
         jump = max_close_jump_pct if max_close_jump_pct > 0 else None
@@ -1314,21 +1413,42 @@ async def run_ingestion(
             max_close_jump_pct=jump,
             fail_on_irregular_intervals=fail_on_irregular_intervals,
         )
-        
-        if source_type == "LOCAL_CSV" and file and file.filename:
-            # Save uploaded file temporarily to act as LOCAL_CSV
+
+        raw_df = None
+        files_merged = None
+        pipeline_source_uri = source_uri
+
+        if source_type == "LOCAL_CSV":
+            uploads = [f for f in (files or []) if f and f.filename]
+            if not uploads:
+                return JSONResponse(
+                    content={"status": "ERROR", "message": "At least one CSV file is required."},
+                )
             os.makedirs("data/db/temp", exist_ok=True)
-            temp_path = f"data/db/temp/{file.filename}"
-            content = await file.read()
-            with open(temp_path, "wb") as f:
-                f.write(content)
-            source_uri = temp_path
+            temp_paths: List[str] = []
+            for upload in uploads:
+                safe_name = os.path.basename(upload.filename)
+                temp_path = os.path.join("data/db/temp", f"{uuid.uuid4().hex}_{safe_name}")
+                content = await upload.read()
+                with open(temp_path, "wb") as f:
+                    f.write(content)
+                temp_paths.append(temp_path)
+
+            merged_df = merge_binance_csv_paths(temp_paths)
+            raw_df = merged_df
+            files_merged = len(temp_paths)
+            pipeline_source_uri = "merged_binance.csv"
 
             if not ticker or ticker.upper() == "UNKNOWN":
-                ticker = _infer_ticker_from_filename(file.filename)
-            
+                ticker = _infer_ticker_from_filename(uploads[0].filename)
+
         result = pipeline.run_pipeline(
-            source_type=source_type, source_uri=source_uri, ticker=ticker, use_cache=use_cache
+            source_type=source_type,
+            source_uri=pipeline_source_uri,
+            ticker=ticker,
+            use_cache=use_cache,
+            raw_df=raw_df,
+            files_merged=files_merged,
         )
         return result
     except Exception as e:

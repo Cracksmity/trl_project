@@ -1,3 +1,8 @@
+import pytest
+
+pytestmark = pytest.mark.integration
+
+
 def test_api():
     print("Testing /api/ingest...")
     import urllib.request
@@ -22,7 +27,7 @@ def test_api():
     file_content = open('data/dummy_internal.csv', 'rb').read()
     ingest_body.extend([
         f"--{boundary}".encode('utf-8'),
-        b'Content-Disposition: form-data; name="file"; filename="dummy_internal.csv"',
+        b'Content-Disposition: form-data; name="files"; filename="dummy_internal.csv"',
         b'Content-Type: text/csv',
         b'',
         file_content,

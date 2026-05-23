@@ -1,0 +1,152 @@
+"""Tests for the AST self-repair loop in AI strategy generation."""
+
+from unittest.mock import MagicMock
+
+import pytest
+from openai import RateLimitError
+
+from api.main import (
+    MAX_AI_STRATEGY_RETRIES,
+    _ast_repair_user_message,
+    _generate_ai_strategy_with_repair,
+)
+
+_VALID_CODE = """
+class OkStrategy(Strategy):
+    def __init__(self, short_window: int = 12, long_window: int = 26):
+        self.short_window = short_window
+        self.long_window = long_window
+
+    def generate_signals(self, data):
+        df = data.copy()
+        df["signal"] = 0
+        return df
+
+    def set_parameters(self, params):
+        self.short_window = params.get("short_window", self.short_window)
+        self.long_window = params.get("long_window", self.long_window)
+"""
+
+_INVALID_CODE = """
+class BadStrategy(Strategy):
+    def __init__(self, lookback: int = 10):
+        self.lookback = lookback
+
+    def generate_signals(self, data):
+        return data
+
+    def set_parameters(self, params):
+        pass
+"""
+
+
+def _mock_completion(content: str | None) -> MagicMock:
+    choice = MagicMock()
+    choice.message.content = content
+    completion = MagicMock()
+    completion.choices = [choice]
+    return completion
+
+
+def _mock_client(responses: list) -> MagicMock:
+    client = MagicMock()
+    client.chat.completions.create.side_effect = responses
+    return client
+
+
+def test_ast_repair_user_message_includes_error():
+    msg = _ast_repair_user_message("unsupported __init__ parameters")
+    assert "AST validation" in msg
+    assert "unsupported __init__ parameters" in msg
+    assert "whitelist" in msg
+
+
+def test_first_attempt_valid():
+    client = _mock_client([_mock_completion(_VALID_CODE)])
+    result = _generate_ai_strategy_with_repair(
+        client, "gpt-4o-mini", [{"role": "user", "content": "test"}]
+    )
+    assert result["success"] is True
+    assert result["class_name"] == "OkStrategy"
+    assert result["attempts"] == 1
+    assert client.chat.completions.create.call_count == 1
+
+
+def test_fail_then_fix_on_second_attempt():
+    client = _mock_client([
+        _mock_completion(_INVALID_CODE),
+        _mock_completion(_VALID_CODE),
+    ])
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "brief"}]
+    result = _generate_ai_strategy_with_repair(client, "gpt-4o-mini", messages)
+
+    assert result["success"] is True
+    assert result["attempts"] == 2
+    assert client.chat.completions.create.call_count == 2
+
+    second_call_messages = client.chat.completions.create.call_args_list[1].kwargs["messages"]
+    assert any(m["role"] == "assistant" for m in second_call_messages)
+    assert any(
+        m["role"] == "user" and "AST validation" in m["content"]
+        for m in second_call_messages
+    )
+
+
+def test_always_invalid_ast_exhausts_retries():
+    client = _mock_client([_mock_completion(_INVALID_CODE)] * MAX_AI_STRATEGY_RETRIES)
+    result = _generate_ai_strategy_with_repair(
+        client, "gpt-4o-mini", [{"role": "user", "content": "test"}]
+    )
+
+    assert result["success"] is False
+    assert str(MAX_AI_STRATEGY_RETRIES) in result["error"]
+    assert result["attempts"] == MAX_AI_STRATEGY_RETRIES
+    assert "code" in result
+    assert client.chat.completions.create.call_count == MAX_AI_STRATEGY_RETRIES
+
+
+def test_rate_limit_stops_immediately():
+    client = MagicMock()
+    client.chat.completions.create.side_effect = RateLimitError(
+        "rate limit", response=MagicMock(), body=None
+    )
+
+    result = _generate_ai_strategy_with_repair(
+        client, "gpt-4o-mini", [{"role": "user", "content": "test"}]
+    )
+
+    assert result["success"] is False
+    assert "rate limit" in result["error"].lower()
+    assert result["attempts"] == 1
+    assert client.chat.completions.create.call_count == 1
+
+
+def test_rate_limit_on_second_attempt_no_third_call():
+    client = MagicMock()
+    client.chat.completions.create.side_effect = [
+        _mock_completion(_INVALID_CODE),
+        RateLimitError("rate limit", response=MagicMock(), body=None),
+    ]
+
+    result = _generate_ai_strategy_with_repair(
+        client, "gpt-4o-mini", [{"role": "user", "content": "test"}]
+    )
+
+    assert result["success"] is False
+    assert "rate limit" in result["error"].lower()
+    assert result["attempts"] == 2
+    assert client.chat.completions.create.call_count == 2
+
+
+def test_empty_content_then_valid():
+    client = _mock_client([
+        _mock_completion(""),
+        _mock_completion(_VALID_CODE),
+    ])
+    result = _generate_ai_strategy_with_repair(
+        client, "gpt-4o-mini", [{"role": "user", "content": "test"}]
+    )
+
+    assert result["success"] is True
+    assert result["attempts"] == 2
+    assert client.chat.completions.create.call_count == 2

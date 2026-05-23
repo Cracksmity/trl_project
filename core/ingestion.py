@@ -4,12 +4,49 @@ import tempfile
 import time
 from pathlib import Path
 from io import StringIO
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 import pandas as pd
 import requests
 
 from core.data_handler import DataHandler
+
+
+BINANCE_RAW_COLUMNS = [
+    "open_time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "close_time",
+    "quote_asset_volume",
+    "number_of_trades",
+    "taker_buy_base_asset_volume",
+    "taker_buy_quote_asset_volume",
+    "ignore",
+]
+
+
+def merge_binance_csv_paths(paths: List[str]) -> pd.DataFrame:
+    """
+    Read headerless Binance CSV exports, assign standard columns, concat, and sort by open_time.
+    """
+    if not paths:
+        raise ValueError("At least one CSV path is required for merge.")
+    frames = []
+    for path in paths:
+        df = pd.read_csv(path, header=None, names=BINANCE_RAW_COLUMNS)
+        frames.append(df)
+    merged = pd.concat(frames, ignore_index=True)
+    open_time = pd.to_datetime(merged["open_time"], unit="ms", errors="coerce")
+    if open_time.isna().any():
+        open_time = pd.to_datetime(merged["open_time"], errors="coerce")
+    merged["open_time"] = open_time
+    merged = merged.dropna(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
+    if merged.empty:
+        raise ValueError("No valid rows after merging Binance CSV files.")
+    return merged
 
 
 def _write_parquet_atomic(df: pd.DataFrame, final_path: str, compression: Optional[str] = "snappy") -> None:
@@ -176,15 +213,27 @@ class IngestionPipeline:
         cache_file = os.path.join(self.cache_dir, f"{ticker}_latest.parquet")
         _write_parquet_atomic(df, cache_file, compression=None)
 
-    def run_pipeline(self, source_type: str, source_uri: str, ticker: str = "UNKNOWN", use_cache: bool = True) -> Dict[str, Any]:
+    def run_pipeline(
+        self,
+        source_type: str,
+        source_uri: str,
+        ticker: str = "UNKNOWN",
+        use_cache: bool = True,
+        raw_df: Optional[pd.DataFrame] = None,
+        files_merged: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """
         Orchestrates the ETL.
+        When raw_df is provided, extraction is skipped (e.g. merged Binance uploads).
         """
         if not ticker or ticker.upper() == "UNKNOWN":
             ticker = self._infer_ticker_from_path(source_uri)
 
-        # 1. Extract
-        raw_df = self.extract(source_type, source_uri)
+        # 1. Extract (or use pre-merged frame)
+        if raw_df is not None:
+            raw_df = raw_df.copy()
+        else:
+            raw_df = self.extract(source_type, source_uri)
         initial_rows = len(raw_df)
 
         # 2. Transform/Validate
@@ -197,7 +246,7 @@ class IngestionPipeline:
         if use_cache:
             self.generate_optimized_cache(clean_df, ticker)
 
-        return {
+        result: Dict[str, Any] = {
             "status": "SUCCESS",
             "initial_rows": initial_rows,
             "cleaned_rows": clean_rows,
@@ -205,3 +254,6 @@ class IngestionPipeline:
             "cache_generated": use_cache,
             "sanitization": sanitization,
         }
+        if files_merged is not None:
+            result["files_merged"] = files_merged
+        return result

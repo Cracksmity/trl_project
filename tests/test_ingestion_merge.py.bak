@@ -1,0 +1,50 @@
+import os
+import tempfile
+
+import pandas as pd
+import pytest
+
+from core.ingestion import BINANCE_RAW_COLUMNS, merge_binance_csv_paths
+
+
+def _write_binance_csv(path: str, open_times_ms: list) -> None:
+    rows = []
+    for i, ts in enumerate(open_times_ms):
+        rows.append(
+            [
+                ts,
+                100 + i,
+                101 + i,
+                99 + i,
+                100.5 + i,
+                1000,
+                ts + 3600000,
+                0,
+                10,
+                500,
+                500,
+                0,
+            ]
+        )
+    pd.DataFrame(rows, columns=BINANCE_RAW_COLUMNS).to_csv(path, header=False, index=False)
+
+
+def test_merge_binance_csv_paths_sorts_chronologically():
+    with tempfile.TemporaryDirectory() as tmp:
+        path_a = os.path.join(tmp, "a.csv")
+        path_b = os.path.join(tmp, "b.csv")
+        # File B has later timestamps but is listed second; rows inside B are out of order.
+        _write_binance_csv(path_a, [1_700_000_000_000, 1_700_086_400_000])
+        _write_binance_csv(path_b, [1_700_259_200_000, 1_700_172_800_000])
+
+        merged = merge_binance_csv_paths([path_b, path_a])
+
+        assert len(merged) == 4
+        assert list(merged["open_time"].astype("int64")) == sorted(
+            [1_700_000_000_000, 1_700_086_400_000, 1_700_172_800_000, 1_700_259_200_000]
+        )
+
+
+def test_merge_binance_csv_paths_requires_at_least_one_path():
+    with pytest.raises(ValueError, match="At least one CSV path"):
+        merge_binance_csv_paths([])

@@ -15,6 +15,14 @@ Plataforma de **backtesting**, **ingesta de datos**, **optimización de parámet
 - Dashboard de analytics, historial de ejecuciones y exportación (CSV / Excel)
 - Strategy Lab con plantillas y generación opcional vía OpenAI
 
+### Hyper-optimization (alcance)
+
+El optimizador del backend solo baraja **`short_window` / `long_window`** o **`rsi_period`** (ver `api/main.py`, rama OPTIMIZE). Las plantillas con otros parámetros (`bb_window`, `fast_ema`, etc.) deben ejecutarse en **Simple Backtest**.
+
+La UI de Backtest Hub **no permite seleccionar** Hyper-optimization si el código en Strategy Lab no cumple el contrato (`__init__` + `set_parameters` para medias o RSI). Para demo: estrategia por defecto (CustomStrategy, medias) o plantilla **MomentumV2** (RSI).
+
+Roadmap (espacios de búsqueda por tipo de estrategia): ver [`docs/prompt-approach-b-hyper-optimization.md`](docs/prompt-approach-b-hyper-optimization.md) — prompt en inglés para un agente de implementación futura.
+
 ## Inicio rápido (sin OpenAI)
 
 La mayoría de funciones **no requieren** clave de OpenAI. Solo `/api/generate_ai_strategy` la necesita.

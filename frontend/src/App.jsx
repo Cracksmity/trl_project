@@ -95,6 +95,34 @@ function isOptimizationExecutionMode(modeValue) {
     m === 'HYPER-OPTIMIZATION+BACKTEST'
   );
 }
+
+/**
+ * Detect optimizer search-space compatibility from strategy source (api/main.py OPTIMIZE branch).
+ * @returns {'windows' | 'rsi' | 'unsupported'}
+ */
+function getStrategyOptimizationKind(strategyCode) {
+  if (!strategyCode || typeof strategyCode !== 'string') return 'unsupported';
+
+  const initMatch = strategyCode.match(/def\s+__init__\s*\(([\s\S]*?)\)\s*:/);
+  if (!initMatch) return 'unsupported';
+  const initSig = initMatch[1];
+  const hasInitParam = (name) => new RegExp(`\\b${name}\\b`).test(initSig);
+
+  const setParamsMatch = strategyCode.match(
+    /def\s+set_parameters\s*\([^)]*\)\s*:[\s\S]*?(?=\n    def |\nclass |\s*$)/,
+  );
+  if (!setParamsMatch) return 'unsupported';
+  const setParamsBody = setParamsMatch[0];
+  const hasSetParam = (name) =>
+    new RegExp(`params\\.get\\(['"]${name}['"]`).test(setParamsBody);
+
+  if (hasInitParam('rsi_period') && hasSetParam('rsi_period')) return 'rsi';
+  if (hasInitParam('short_window') && hasInitParam('long_window') && hasSetParam('short_window') && hasSetParam('long_window')) {
+    return 'windows';
+  }
+  return 'unsupported';
+}
+
 const formatTooltipTimestamp = (value) => {
   const dt = new Date(value);
   if (Number.isNaN(dt.getTime())) return String(value);
@@ -1139,6 +1167,25 @@ export default function App() {
     () => Object.values(backtestFieldErrors).some(Boolean),
     [backtestFieldErrors],
   );
+
+  const strategyOptimizationKind = useMemo(
+    () => getStrategyOptimizationKind(strategyCode),
+    [strategyCode],
+  );
+
+  const canHyperOptimize = strategyOptimizationKind !== 'unsupported';
+
+  useEffect(() => {
+    if (!canHyperOptimize && isOptimizationExecutionMode(mode)) {
+      setMode('SIMPLE');
+    }
+  }, [canHyperOptimize, mode]);
+
+  const handleExecutionModeChange = (e) => {
+    const next = e.target.value;
+    if (next === 'OPTIMIZE' && !canHyperOptimize) return;
+    setMode(next);
+  };
 
   const pickCsvFile = (f) => {
     if (!f) return false;
@@ -2527,11 +2574,19 @@ export default function App() {
                   <span className="form-section-title">Execution mode</span>
                 </summary>
               <div className="input-group" style={{ marginTop: '0' }}>
-                <label>Execution Mode</label>
-                <select value={mode} onChange={(e) => setMode(e.target.value)}>
+                <select
+                  value={mode}
+                  onChange={handleExecutionModeChange}
+                  aria-label="Execution mode"
+                >
                   <option value="SIMPLE">Simple Backtest</option>
-                  <option value="OPTIMIZE">Hyper-optimization + Backtest</option>
+                  <option value="OPTIMIZE" disabled={!canHyperOptimize}>Hyper-optimization + Backtest</option>
                 </select>
+                {!canHyperOptimize && (
+                  <p className="field-error-msg" role="alert" style={{ marginTop: '8px' }}>
+                    The current strategy is not compatible with automatic optimization. Use a moving-average template (short/long) or RSI, or switch to simple backtest.
+                  </p>
+                )}
               </div>
 
               {isOptimizationExecutionMode(mode) && (
@@ -2580,24 +2635,31 @@ export default function App() {
                     </select>
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginTop: '12px' }}>
-                    <div className="input-group">
-                      <label>Short min / max / step</label>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <input type="number" placeholder="Min" aria-label="Short window minimum" value={optShortMin} onChange={(e) => setOptShortMin(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" placeholder="Max" aria-label="Short window maximum" value={optShortMax} onChange={(e) => setOptShortMax(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" placeholder="Step" aria-label="Short window step" min={1} value={optShortStep} onChange={(e) => setOptShortStep(Number(e.target.value))} style={{ width: '100%' }} />
+                  {strategyOptimizationKind === 'windows' && (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginTop: '12px' }}>
+                      <div className="input-group">
+                        <label>Short min / max / step</label>
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <input type="number" placeholder="Min" aria-label="Short window minimum" value={optShortMin} onChange={(e) => setOptShortMin(Number(e.target.value))} style={{ width: '100%' }} />
+                          <input type="number" placeholder="Max" aria-label="Short window maximum" value={optShortMax} onChange={(e) => setOptShortMax(Number(e.target.value))} style={{ width: '100%' }} />
+                          <input type="number" placeholder="Step" aria-label="Short window step" min={1} value={optShortStep} onChange={(e) => setOptShortStep(Number(e.target.value))} style={{ width: '100%' }} />
+                        </div>
+                      </div>
+                      <div className="input-group">
+                        <label>Long min / max / step</label>
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <input type="number" placeholder="Min" aria-label="Long window minimum" value={optLongMin} onChange={(e) => setOptLongMin(Number(e.target.value))} style={{ width: '100%' }} />
+                          <input type="number" placeholder="Max" aria-label="Long window maximum" value={optLongMax} onChange={(e) => setOptLongMax(Number(e.target.value))} style={{ width: '100%' }} />
+                          <input type="number" placeholder="Step" aria-label="Long window step" min={1} value={optLongStep} onChange={(e) => setOptLongStep(Number(e.target.value))} style={{ width: '100%' }} />
+                        </div>
                       </div>
                     </div>
-                    <div className="input-group">
-                      <label>Long min / max / step</label>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <input type="number" placeholder="Min" aria-label="Long window minimum" value={optLongMin} onChange={(e) => setOptLongMin(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" placeholder="Max" aria-label="Long window maximum" value={optLongMax} onChange={(e) => setOptLongMax(Number(e.target.value))} style={{ width: '100%' }} />
-                        <input type="number" placeholder="Step" aria-label="Long window step" min={1} value={optLongStep} onChange={(e) => setOptLongStep(Number(e.target.value))} style={{ width: '100%' }} />
-                      </div>
-                    </div>
-                  </div>
+                  )}
+                  {strategyOptimizationKind === 'rsi' && (
+                    <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '12px', marginBottom: 0 }}>
+                      rsi_period will be optimized from 5 to 30 (server-side range).
+                    </p>
+                  )}
                   
                   <div style={{ display: 'flex', gap: '16px' }}>
                     <div className="input-group" style={{ flex: 1 }}>
@@ -2657,7 +2719,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={runBacktest}
-                  disabled={isLoading || backtestFormInvalid}
+                  disabled={
+                    isLoading ||
+                    backtestFormInvalid ||
+                    (isOptimizationExecutionMode(mode) && !canHyperOptimize)
+                  }
                   style={{ width: '100%' }}
                 >
                   {isLoading ? (

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.png" alt="TRL Backtesting Lab" width="360">
+</p>
+
 # TRL Backtesting Lab
 
 [![CI](https://github.com/Cracksmity/trl_project/actions/workflows/ci.yml/badge.svg)](https://github.com/Cracksmity/trl_project/actions/workflows/ci.yml)

@@ -1,0 +1,34 @@
+# VPS override para techhub:
+# - Conecta trl-web al proxy compartido (~/proxy, conf.d/80-trl.conf) por deploy_espejo-net.
+# - Elimina puertos publicados en el host y aplica límites de CPU/RAM/PIDs para proteger
+#   cracksmity-site y los demás servicios del VPS.
+# - NO usar `--remove-orphans` (red compartida con proxy-nginx).
+services:
+  api:
+    container_name: trl-api
+    environment:
+      TRL_CORS_ORIGINS: ${TRL_CORS_ORIGINS:-https://trl.cracksmity.dev}
+      AI_DEFAULT_MODEL: ${AI_DEFAULT_MODEL:-gemini-4-hydrogen}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1024m
+    cpus: 2.0
+    pids_limit: 128
+
+  web:
+    container_name: trl-web
+    ports: !reset []
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    networks:
+      - default
+      - web
+
+networks:
+  web:
+    external: true
+    name: deploy_espejo-net

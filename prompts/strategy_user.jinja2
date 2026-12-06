@@ -19,8 +19,8 @@ Design a trading strategy for the Trading Research Lab backtester.
 {% endif %}
 {% endif %}
 ## Implementation notes
-- Choose __init__ signature (a) short_window/long_window OR (b) rsi_period based on the family above.
-- Hardcode non-optimizable thresholds inside generate_signals.
+- Choose exactly one optimizer-compatible __init__ signature with defaults: (short_window, long_window), (rsi_period), (fast_ema, slow_ema), or (bb_window, bb_std) matching the family above.
+- Hardcode any extra thresholds or filter windows (e.g. SMA200) inside generate_signals.
 - Name the class descriptively (PascalCase, suffix Strategy).
 
 {% if few_shot_code %}

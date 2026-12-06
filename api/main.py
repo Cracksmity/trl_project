@@ -12,7 +12,7 @@ from pathlib import Path
 from io import BytesIO, StringIO
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -91,13 +91,16 @@ def _pyarrow_available() -> bool:
         return False
 
 
+RESULTS_DIR = os.path.join("data", "results")
+
+
 def _persist_exec_series(equity_curve: list, trade_log: list, exec_id: int) -> Tuple[str, str]:
     """
     Store per-execution equity and trades. Prefer Parquet + pyarrow; if pyarrow is
     missing, fall back to CSV so backtests still complete.
     """
-    os.makedirs("data/results", exist_ok=True)
-    base = os.path.join("data/results", f"exec_{exec_id}")
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    base = os.path.join(RESULTS_DIR, f"exec_{exec_id}")
     curve_df = pd.DataFrame(equity_curve)
     trade_df = pd.DataFrame(trade_log)
     if _pyarrow_available():
@@ -138,6 +141,18 @@ from core.lifecycle import (
     list_portfolio_strategies,
     unexclude_strategy,
     validate_cache_basename,
+)
+from core.ai_strategy_generator import (
+    ALLOWED_AI_INIT_PARAMS as _ALLOWED_AI_INIT_PARAMS,
+    MAX_AI_STRATEGY_RETRIES,
+    ProviderNotConfiguredError,
+    build_repair_user_message,
+    create_llm_client,
+    generate_ai_strategy_with_repair as _run_ai_strategy_repair,
+    get_ai_models_status,
+    resolve_ai_model,
+    strip_markdown_code_fences as _strip_markdown_code_fences,
+    validate_ai_strategy_compat as _validate_ai_strategy_compat,
 )
 from core.ai_strategy_prompt import (
     GenerateAiStrategyRequest,
@@ -235,16 +250,54 @@ def _export_report_error_page(backtest_id: int, message: str) -> str:
     safe_msg = html.escape(message)
     safe_id = html.escape(str(backtest_id))
     return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"/><title>Export failed</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:560px;margin:48px auto;padding:24px;color:#333}}</style>
-</head><body><h1>Report export failed</h1><p>Backtest ID: {safe_id}</p><p>{safe_msg}</p></body></html>"""
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="color-scheme" content="light dark"/>
+  <title>Export failed | Trading Research Lab</title>
+  <style>
+    :root {{
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --text: #0f172a;
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #090b10;
+        --text: #f8fafc;
+      }}
+    }}
+    body {{
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      line-height: 1.5;
+    }}
+    main {{
+      max-inline-size: 40rem;
+      margin-inline: auto;
+      padding: 3rem 1.5rem;
+    }}
+    h1 {{ text-wrap: balance; }}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Report export failed</h1>
+    <p>Backtest ID: {safe_id}</p>
+    <p>{safe_msg}</p>
+  </main>
+</body>
+</html>"""
 
 
 def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: List[Trade]) -> str:
     display_ticker = html.escape(_display_ticker_for_export(bt))
     strat = html.escape(str(bt.strategy_name or "Strategy"))
     run_dt = html.escape(str(bt.run_date) if bt.run_date else "—")
-    title_esc = html.escape(f"TRL Report #{bt.id}")
+    title_esc = html.escape(f"TRL Report #{bt.id} | Trading Research Lab")
 
     metrics_cards = f"""
     <div class="metric"><span class="metric-label">Total return</span><span class="metric-value">{_fmt_export_float(pm.total_return)}%</span></div>
@@ -264,8 +317,8 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
             cfg_preview = html.escape(json.dumps(cfg, indent=2, default=str)[:12000])
             config_block = f"""
             <section class="panel">
-                <h2>Run configuration</h2>
-                <pre class="config-pre">{cfg_preview}</pre>
+                <h2 id="run-config-heading">Run configuration</h2>
+                <pre class="config-pre" role="region" aria-labelledby="run-config-heading" tabindex="0"><code>{cfg_preview}</code></pre>
             </section>
             """
         except json.JSONDecodeError:
@@ -275,10 +328,10 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
     for t in trades[-20:]:
         trades_rows += (
             "<tr>"
-            f"<td>{html.escape(str(t.exit_time) if t.exit_time is not None else '—')}</td>"
+            f"<th scope=\"row\">{html.escape(str(t.exit_time) if t.exit_time is not None else '—')}</th>"
             f"<td>{html.escape(str(t.trade_type) if t.trade_type is not None else '—')}</td>"
-            f"<td>{html.escape(str(t.exit_price) if t.exit_price is not None else '—')}</td>"
-            f"<td>{html.escape(str(t.pnl) if t.pnl is not None else '—')}</td>"
+            f"<td class=\"num\">{html.escape(str(t.exit_price) if t.exit_price is not None else '—')}</td>"
+            f"<td class=\"num\">{html.escape(str(t.pnl) if t.pnl is not None else '—')}</td>"
             "</tr>"
         )
 
@@ -287,20 +340,66 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
 <head>
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <meta name="color-scheme" content="light dark"/>
     <title>{title_esc}</title>
     <style>
         :root {{
-            --bg: #f0f2f5;
-            --surface: #ffffff;
-            --text: #1a1d21;
-            --muted: #5c6570;
-            --accent: #2563eb;
-            --accent-soft: #eff6ff;
-            --border: #e2e6eb;
-            --radius: 12px;
-            --shadow: 0 1px 3px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.04);
+            color-scheme: light dark;
+            --bg-light: #f0f2f5;
+            --bg-dark: #090b10;
+            --surface-light: #ffffff;
+            --surface-dark: #12141c;
+            --surface-subtle-light: #f8fafc;
+            --surface-subtle-dark: #191d29;
+            --text-light: #1a1d21;
+            --text-dark: #f8fafc;
+            --muted-light: #4b5563;
+            --muted-dark: #94a3b8;
+            --accent-light: #2563eb;
+            --accent-dark: #818cf8;
+            --accent-soft-light: #eff6ff;
+            --accent-soft-dark: rgba(99, 102, 241, 0.14);
+            --border-light: #dbe1e8;
+            --border-dark: rgba(255, 255, 255, 0.12);
+
+            --bg: var(--bg-light);
+            --surface: var(--surface-light);
+            --surface-subtle: var(--surface-subtle-light);
+            --text: var(--text-light);
+            --muted: var(--muted-light);
+            --accent: var(--accent-light);
+            --accent-soft: var(--accent-soft-light);
+            --border: var(--border-light);
+            --radius: 0.75rem;
+            --shadow: 0 1px 3px rgba(0, 0, 0, .08), 0 4px 12px rgba(0, 0, 0, .04);
         }}
-        * {{ box-sizing: border-box; }}
+        @media (prefers-color-scheme: dark) {{
+            :root {{
+                --bg: var(--bg-dark);
+                --surface: var(--surface-dark);
+                --surface-subtle: var(--surface-subtle-dark);
+                --text: var(--text-dark);
+                --muted: var(--muted-dark);
+                --accent: var(--accent-dark);
+                --accent-soft: var(--accent-soft-dark);
+                --border: var(--border-dark);
+                --shadow: 0 8px 24px rgba(0, 0, 0, .35);
+            }}
+        }}
+        @supports (color: light-dark(white, black)) {{
+            :root {{
+                --bg: light-dark(var(--bg-light), var(--bg-dark));
+                --surface: light-dark(var(--surface-light), var(--surface-dark));
+                --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
+                --text: light-dark(var(--text-light), var(--text-dark));
+                --muted: light-dark(var(--muted-light), var(--muted-dark));
+                --accent: light-dark(var(--accent-light), var(--accent-dark));
+                --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+                --border: light-dark(var(--border-light), var(--border-dark));
+            }}
+        }}
+        html {{ box-sizing: border-box; }}
+        body, header, main, section, div, pre, table {{ box-sizing: inherit; }}
         body {{
             font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
             margin: 0;
@@ -308,55 +407,72 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
             color: var(--text);
             line-height: 1.5;
         }}
-        .wrap {{ max-width: 960px; margin: 0 auto; padding: 32px 20px 48px; }}
+        .visually-hidden {{
+            position: absolute;
+            clip-path: inset(50%);
+            overflow: hidden;
+            width: 1px;
+            height: 1px;
+            margin: -1px;
+            padding: 0;
+            border: 0;
+            white-space: nowrap;
+        }}
+        :where(a, button, [tabindex]):focus-visible {{
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+        }}
+        .wrap {{ max-inline-size: 60rem; margin-inline: auto; padding: 2rem 1.25rem 3rem; }}
         .hero {{
             background: linear-gradient(135deg, var(--surface) 0%, var(--accent-soft) 100%);
             border: 1px solid var(--border);
             border-radius: var(--radius);
-            padding: 28px 32px;
+            padding: 1.75rem 2rem;
             box-shadow: var(--shadow);
-            margin-bottom: 28px;
+            margin-block-end: 1.75rem;
         }}
-        .hero-top {{ display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }}
+        .hero-top {{ display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 1rem; }}
         .brand {{ font-size: 0.85rem; font-weight: 600; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; }}
+        .hero-title {{ margin: 0.5rem 0 0; font-size: 1.4rem; font-weight: 600; text-wrap: balance; }}
         .ticker-pill {{
             display: inline-block;
-            font-size: 1.75rem;
+            font-size: 1.5rem;
             font-weight: 700;
             letter-spacing: -0.02em;
             background: var(--surface);
             color: var(--accent);
-            padding: 10px 18px;
-            border-radius: 10px;
+            padding: 0.55rem 1.1rem;
+            border-radius: 0.625rem;
             border: 2px solid var(--accent);
             box-shadow: var(--shadow);
         }}
-        .hero-meta {{ color: var(--muted); font-size: 0.95rem; margin-top: 12px; }}
+        .hero-meta {{ color: var(--muted); font-size: 0.95rem; margin-block-start: 0.75rem; }}
         .hero-meta strong {{ color: var(--text); }}
         .panel {{
             background: var(--surface);
             border: 1px solid var(--border);
             border-radius: var(--radius);
-            padding: 24px 28px;
-            margin-bottom: 24px;
+            padding: 1.5rem 1.75rem;
+            margin-block-end: 1.5rem;
             box-shadow: var(--shadow);
         }}
         .panel h2 {{
-            margin: 0 0 18px;
+            margin: 0 0 1.125rem;
             font-size: 1.1rem;
             font-weight: 600;
             color: var(--text);
+            text-wrap: balance;
         }}
         .metrics-grid {{
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-            gap: 14px;
+            grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+            gap: 0.875rem;
         }}
         .metric {{
             background: var(--accent-soft);
             border: 1px solid var(--border);
-            border-radius: 10px;
-            padding: 14px 16px;
+            border-radius: 0.625rem;
+            padding: 0.875rem 1rem;
         }}
         .metric-label {{
             display: block;
@@ -365,7 +481,7 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
             text-transform: uppercase;
             letter-spacing: 0.05em;
             color: var(--muted);
-            margin-bottom: 6px;
+            margin-block-end: 0.375rem;
         }}
         .metric-value {{
             font-size: 1.35rem;
@@ -376,7 +492,7 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
         .capital-row {{
             display: flex;
             flex-wrap: wrap;
-            gap: 24px;
+            gap: 1.5rem;
         }}
         .capital-item span:first-child {{
             display: block;
@@ -391,30 +507,42 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
             font-weight: 600;
             font-variant-numeric: tabular-nums;
         }}
+        .table-wrapper {{
+            overflow-x: auto;
+            max-inline-size: 100%;
+            border-radius: 0.5rem;
+        }}
         table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
-        th, td {{ padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); }}
-        th {{
-            background: #f8fafc;
+        th, td {{ padding: 0.75rem 0.875rem; text-align: start; border-bottom: 1px solid var(--border); }}
+        thead th {{
+            background: var(--surface-subtle);
             font-weight: 600;
             font-size: 0.75rem;
             text-transform: uppercase;
             letter-spacing: 0.04em;
             color: var(--muted);
+            text-wrap: balance;
         }}
-        tbody tr:hover {{ background: #fafbfc; }}
+        tbody th {{ font-weight: 500; font-variant-numeric: tabular-nums; }}
+        td.num {{ font-variant-numeric: tabular-nums; }}
+        tbody tr:hover {{ background: var(--surface-subtle); }}
         .config-pre {{
             white-space: pre-wrap;
-            word-break: break-word;
+            overflow-wrap: anywhere;
             font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: 12px;
+            font-size: 0.8125rem;
             line-height: 1.45;
-            max-height: 420px;
+            max-block-size: 26rem;
             overflow: auto;
             margin: 0;
-            padding: 16px;
-            background: #f8fafc;
-            border-radius: 8px;
+            padding: 1rem;
+            background: var(--surface-subtle);
+            border-radius: 0.5rem;
             border: 1px solid var(--border);
+        }}
+        @media (forced-colors: active) {{
+            .hero {{ background: Canvas; border-color: CanvasText; }}
+            .ticker-pill {{ border-color: Highlight; color: CanvasText; }}
         }}
     </style>
 </head>
@@ -424,40 +552,45 @@ def _render_backtest_report_html(bt: Backtest, pm: PerformanceMetrics, trades: L
             <div class="hero-top">
                 <div>
                     <div class="brand">Trading Research Lab</div>
-                    <h1 style="margin:8px 0 0;font-size:1.35rem;font-weight:600">Performance report</h1>
+                    <h1 class="hero-title">Performance report</h1>
                     <p class="hero-meta">
                         Execution <strong>#{bt.id}</strong>
                         · Strategy <strong>{strat}</strong><br/>
                         Run date <strong>{run_dt}</strong>
                     </p>
                 </div>
-                <div class="ticker-pill" title="Instrument">{display_ticker}</div>
+                <div class="ticker-pill"><span class="visually-hidden">Instrument: </span>{display_ticker}</div>
             </div>
         </header>
 
-        <section class="panel">
-            <h2>Key performance metrics</h2>
-            <div class="metrics-grid">{metrics_cards}</div>
-        </section>
+        <main>
+            <section class="panel">
+                <h2>Key performance metrics</h2>
+                <div class="metrics-grid">{metrics_cards}</div>
+            </section>
 
-        <section class="panel">
-            <h2>Capital</h2>
-            <div class="capital-row">
-                <div class="capital-item"><span>Initial capital</span><span>${init_cap}</span></div>
-                <div class="capital-item"><span>Final balance</span><span>${fin_bal}</span></div>
-            </div>
-        </section>
+            <section class="panel">
+                <h2>Capital</h2>
+                <div class="capital-row">
+                    <div class="capital-item"><span>Initial capital</span><span>${init_cap}</span></div>
+                    <div class="capital-item"><span>Final balance</span><span>${fin_bal}</span></div>
+                </div>
+            </section>
 
-        <section class="panel">
-            <h2>Recent trades (last 20)</h2>
-            <table>
-                <thead>
-                    <tr><th>Time</th><th>Action</th><th>Exit price</th><th>PnL</th></tr>
-                </thead>
-                <tbody>{trades_rows}</tbody>
-            </table>
-        </section>
-        {config_block}
+            <section class="panel">
+                <h2 id="recent-trades-heading">Recent trades (last 20)</h2>
+                <div class="table-wrapper" role="region" aria-labelledby="recent-trades-heading" tabindex="0">
+                    <table>
+                        <caption class="visually-hidden">Last 20 executed trades for backtest #{bt.id}</caption>
+                        <thead>
+                            <tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Exit price</th><th scope="col">PnL</th></tr>
+                        </thead>
+                        <tbody>{trades_rows}</tbody>
+                    </table>
+                </div>
+            </section>
+            {config_block}
+        </main>
     </div>
 </body>
 </html>"""
@@ -478,207 +611,193 @@ os.makedirs("data/results", exist_ok=True)
 DB_URL = "sqlite:///data/db/trl_database.db"
 db_engine = setup_database(DB_URL)
 
-# --- Security: Strategy code validation (C1) ---
-_BLOCKED_IMPORTS = {
-    'os', 'sys', 'subprocess', 'shutil', 'socket', 'http', 'urllib',
-    'pathlib', 'glob', 'ctypes', 'importlib', 'builtins', 'code',
-    'compile', 'eval', 'exec', 'pickle', 'shelve', 'signal',
-    'multiprocessing', 'threading', 'webbrowser', 'tempfile',
+# --- Security: Strategy code validation & restricted sandbox ---
+_ALLOWED_IMPORT_ROOTS = {"pandas", "numpy", "math", "statistics", "typing", "strategies"}
+_BLOCKED_NAMES = {
+    "open",
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "dir",
+    "breakpoint",
+    "input",
+    "__builtins__",
+    "__loader__",
+    "__spec__",
 }
-_BLOCKED_FUNCTIONS = {'open', 'exec', 'eval', 'compile', '__import__', 'getattr', 'setattr', 'delattr', 'globals', 'locals'}
+_SAFE_BUILTINS = {
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "filter": filter,
+    "float": float,
+    "int": int,
+    "isinstance": isinstance,
+    "issubclass": issubclass,
+    "len": len,
+    "list": list,
+    "map": map,
+    "max": max,
+    "min": min,
+    "pow": pow,
+    "range": range,
+    "round": round,
+    "set": set,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+    "zip": zip,
+    "super": super,
+    "object": object,
+    "staticmethod": staticmethod,
+    "classmethod": classmethod,
+    "property": property,
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "KeyError": KeyError,
+    "IndexError": IndexError,
+    "ZeroDivisionError": ZeroDivisionError,
+    "RuntimeError": RuntimeError,
+    "Exception": Exception,
+    "None": None,
+    "True": True,
+    "False": False,
+    "__build_class__": __build_class__,
+}
+
+
+def _restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
+    root = str(name).split(".")[0]
+    if level != 0 or root not in _ALLOWED_IMPORT_ROOTS:
+        raise ImportError(f"Security Error: Import '{name}' is not allowed in strategy code.")
+    return __import__(name, globals, locals, fromlist, level)
+
 
 def _validate_strategy_code(code: str):
-    """Validates user-submitted strategy code for dangerous operations."""
-    # Check for blocked imports
-    import_pattern = re.compile(r'(?:^|\s)(?:import|from)\s+(\w+)', re.MULTILINE)
-    found_imports = import_pattern.findall(code)
-    for imp in found_imports:
-        if imp in _BLOCKED_IMPORTS:
-            raise ValueError(f"Security Error: Import '{imp}' is not allowed in strategy code.")
-    
-    # Check for blocked function calls
-    for func in _BLOCKED_FUNCTIONS:
-        pattern = re.compile(rf'(?<!\w){re.escape(func)}\s*\(')
-        if pattern.search(code):
-            raise ValueError(f"Security Error: Function '{func}()' is not allowed in strategy code.")
-
-
-def _strip_markdown_code_fences(raw: str) -> str:
-    """Remove accidental ``` / ```python wrappers from model output."""
-    if not raw:
-        return ""
-    s = raw.strip()
-    if not s.startswith("```"):
-        return s
-    newline = s.find("\n")
-    if newline == -1:
-        return s[3:].replace("`", "").strip()
-    body = s[newline + 1 :]
-    if body.rstrip().endswith("```"):
-        body = body.rstrip()[:-3].rstrip()
-    return body.strip()
-
-
-_ALLOWED_AI_INIT_PARAMS = {"short_window", "long_window", "rsi_period"}
-
-
-def _validate_ai_strategy_compat(code: str) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Parse generated code and verify it conforms to the optimizer-compatible contract.
-    Returns (class_name, error_message). class_name is set only when code is compatible.
-    """
+    """AST-based validation of user-submitted strategy code for dangerous operations."""
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
-        return None, f"Generated code has a syntax error ({e.msg} at line {e.lineno})."
+        raise ValueError(f"Strategy syntax error: {e.msg} (line {e.lineno}).") from e
 
-    strategy_class: Optional[ast.ClassDef] = None
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and any(
-            isinstance(b, ast.Name) and b.id == "Strategy" for b in node.bases
-        ):
-            strategy_class = node
-            break
-    if strategy_class is None:
-        return None, "Generated code does not define a class inheriting from Strategy."
-
-    methods = {n.name for n in strategy_class.body if isinstance(n, ast.FunctionDef)}
-    missing = {"__init__", "generate_signals", "set_parameters"} - methods
-    if missing:
-        return None, f"Generated class is missing required methods: {sorted(missing)}."
-
-    init_method = next(
-        n for n in strategy_class.body
-        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
-    )
-    init_params = [a.arg for a in init_method.args.args if a.arg != "self"]
-    extras = [p for p in init_params if p not in _ALLOWED_AI_INIT_PARAMS]
-    if extras:
-        return None, (
-            f"Generated strategy uses unsupported __init__ parameters: {extras}. "
-            f"Only {sorted(_ALLOWED_AI_INIT_PARAMS)} are allowed for optimizer compatibility. "
-            "Click Generate AI Strategy again."
-        )
-    has_windows = {"short_window", "long_window"}.issubset(init_params)
-    has_rsi = "rsi_period" in init_params
-    if not (has_windows or has_rsi):
-        return None, (
-            "Generated strategy must accept either (short_window, long_window) or (rsi_period). "
-            "Click Generate AI Strategy again."
-        )
-    if not strategy_class.name.endswith("Strategy"):
-        return None, (
-            f"Generated class name '{strategy_class.name}' must end with 'Strategy'. "
-            "Click Generate AI Strategy again."
-        )
-    return strategy_class.name, None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root not in _ALLOWED_IMPORT_ROOTS:
+                    raise ValueError(f"Security Error: Import '{alias.name}' is not allowed in strategy code.")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            root = mod.split(".")[0]
+            if node.level != 0 or root not in _ALLOWED_IMPORT_ROOTS:
+                raise ValueError(f"Security Error: Import from '{mod}' is not allowed in strategy code.")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr != "__init__":
+                raise ValueError(f"Security Error: Access to dunder attribute '{node.attr}' is not allowed.")
+        elif isinstance(node, ast.Name):
+            if node.id in _BLOCKED_NAMES:
+                raise ValueError(f"Security Error: Identifier '{node.id}' is not allowed in strategy code.")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "type" and len(node.args) > 1:
+                raise ValueError("Security Error: Dynamic class creation via type() is not allowed.")
 
 
-MAX_AI_STRATEGY_RETRIES = 3
+def _build_strategy_exec_globals() -> Dict[str, Any]:
+    safe_builtins = dict(_SAFE_BUILTINS)
+    safe_builtins["__import__"] = _restricted_import
+    return {
+        "__builtins__": safe_builtins,
+        "__name__": "__trl_strategy__",
+        "Strategy": Strategy,
+        "pd": pd,
+        "np": np,
+    }
 
 
 def _ast_repair_user_message(compat_error: str) -> str:
-    return (
-        f"Your previous generated code failed AST validation with this error: {compat_error}. "
-        "Please rewrite the code to fix this specific issue, ensuring you strictly follow "
-        "the parameter whitelist and class structure rules."
-    )
+    return build_repair_user_message("AST validation", compat_error)
 
 
 def _generate_ai_strategy_with_repair(
     client: OpenAI,
     model: str,
     messages: List[Dict[str, str]],
+    *,
+    provider_label: str = "AI provider",
+    use_structured_outputs: bool = True,
 ) -> Dict[str, Any]:
     """
-    Run up to MAX_AI_STRATEGY_RETRIES OpenAI completions with AST-guided repair messages.
-    Returns a dict with success, and on success: code, class_name, attempts.
-    On failure: error, attempts, and optionally code from the last attempt.
+    Delegate to core.ai_strategy_generator with this API's sandbox validator and globals.
     """
-    messages = list(messages)
-    last_code: Optional[str] = None
-    last_error: Optional[str] = None
-
-    for attempt in range(1, MAX_AI_STRATEGY_RETRIES + 1):
-        try:
-            completion = client.chat.completions.create(
-                model=model,
-                messages=messages,
-            )
-            raw = completion.choices[0].message.content
-        except RateLimitError as e:
-            return {
-                "success": False,
-                "error": f"OpenAI rate limit: {e}",
-                "attempts": attempt,
-            }
-        except (APITimeoutError, APIConnectionError) as e:
-            return {
-                "success": False,
-                "error": f"OpenAI connection error: {e}",
-                "attempts": attempt,
-            }
-        except Exception as e:
-            logger.exception("generate_ai_strategy OpenAI call failed: %s", e)
-            return {
-                "success": False,
-                "error": f"OpenAI request failed: {e}",
-                "attempts": attempt,
-            }
-
-        if raw is None or not str(raw).strip():
-            last_error = (
-                "OpenAI returned empty content. Try again or change OPENAI_MODEL."
-            )
-            if attempt < MAX_AI_STRATEGY_RETRIES:
-                messages.append(
-                    {"role": "user", "content": _ast_repair_user_message(last_error)}
-                )
-                continue
-            break
-
-        code = _strip_markdown_code_fences(str(raw))
-        last_code = code
-        class_name, compat_error = _validate_ai_strategy_compat(code)
-        if compat_error is None:
-            return {
-                "success": True,
-                "code": code,
-                "class_name": class_name,
-                "attempts": attempt,
-            }
-
-        last_error = compat_error
-        if attempt < MAX_AI_STRATEGY_RETRIES:
-            messages.append({"role": "assistant", "content": code})
-            messages.append(
-                {"role": "user", "content": _ast_repair_user_message(compat_error)}
-            )
-
-    error_msg = (
-        f"Could not generate a compatible strategy after {MAX_AI_STRATEGY_RETRIES} "
-        f"attempts. Last error: {last_error or 'unknown'}"
+    return _run_ai_strategy_repair(
+        client,
+        model,
+        messages,
+        provider_label=provider_label,
+        use_structured_outputs=use_structured_outputs,
+        validate_security_fn=_validate_strategy_code,
+        exec_globals_fn=_build_strategy_exec_globals,
     )
-    result: Dict[str, Any] = {
-        "success": False,
-        "error": error_msg,
-        "attempts": MAX_AI_STRATEGY_RETRIES,
-    }
-    if last_code is not None:
-        result["code"] = last_code
-    return result
 
 
 app = FastAPI(title="Trading Research Lab API")
 
-# Allow CORS for Vite frontend
+# Allow CORS for local Vite frontend (configurable via TRL_CORS_ORIGINS env var)
+_default_cors = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+_env_cors = os.getenv("TRL_CORS_ORIGINS", "").strip()
+_cors_origins = [o.strip() for o in _env_cors.split(",") if o.strip()] if _env_cors else _default_cors
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # Since it's a local tool
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=()")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+    path = request.url.path
+    if path.startswith("/api/"):
+        content_type = response.headers.get("content-type", "")
+        if "text/html" in content_type:
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            )
+        else:
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'",
+            )
+    return response
 
 @app.get("/api/status")
 def status():
@@ -690,59 +809,80 @@ def strategy_templates():
     return JSONResponse(content={"templates": get_predefined_strategy_templates()})
 
 
+@app.get("/api/ai-models")
+def list_ai_models():
+    """Return available AI strategy models, active default, and provider configuration status."""
+    return JSONResponse(content=get_ai_models_status())
+
+
 @app.post("/api/generate_ai_strategy")
 def generate_ai_strategy(req: GenerateAiStrategyRequest):
     """
-    Uses OpenAI to synthesize Strategy-subclass Python code for the Strategy Lab editor.
+    Uses Google Gemini (gemini-4-hydrogen, default) or OpenAI (gpt-6.1-terra, gpt-6.2-sol)
+    to synthesize verified Strategy-subclass Python code for the Strategy Lab editor.
 
-    =========================================================================
-    *** OPENAI API KEY — YOU MUST CONFIGURE THIS YOURSELF ***
-    Set the environment variable OPENAI_API_KEY before starting the API server
-    (e.g. PowerShell: $env:OPENAI_API_KEY = "sk-..." ; uvicorn ...).
+    Configure GEMINI_API_KEY (or GOOGLE_API_KEY) and/or OPENAI_API_KEY via environment or .env.
     Do NOT paste real keys into source code or commit them to git.
-    Optional: OPENAI_MODEL selects the chat model (see OpenAI docs for IDs available on your account).
-    =========================================================================
     """
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
+    model = resolve_ai_model(req.model)
+    try:
+        client, model_spec = create_llm_client(model)
+    except ProviderNotConfiguredError as e:
         return JSONResponse(
             status_code=503,
             content={
                 "success": False,
-                "error": (
-                    "OPENAI_API_KEY is not set on the server. "
-                    "Add your API key to the environment and restart the API."
-                ),
+                "error": str(e),
+                "provider": e.provider,
+                "model": e.model_id,
+                "expected_envs": list(e.expected_envs),
             },
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
-    model = (req.model or os.getenv("OPENAI_MODEL") or "gpt-5.5").strip()
     prompt_mode = resolve_mode(req)
     messages = build_chat_messages(req)
 
     try:
-        client = OpenAI(api_key=api_key)
-        outcome = _generate_ai_strategy_with_repair(client, model, messages)
+        outcome = _generate_ai_strategy_with_repair(
+            client,
+            model,
+            messages,
+            provider_label=model_spec["provider_label"],
+            use_structured_outputs=model_spec["supports_structured_outputs"],
+        )
     except Exception as e:
         logger.exception("generate_ai_strategy failed: %s", e)
         return JSONResponse(
-            content={"success": False, "error": f"OpenAI request failed: {e}"},
+            content={
+                "success": False,
+                "error": f"{model_spec['provider_label']} request failed: {e}",
+                "provider": model_spec["provider"],
+                "model": model,
+            },
         )
 
     if outcome["success"]:
-        return JSONResponse(
-            content={
-                "success": True,
-                "code": outcome["code"],
-                "class_name": outcome["class_name"],
-                "prompt_mode": prompt_mode,
-                "attempts": outcome["attempts"],
-            }
-        )
+        payload: Dict[str, Any] = {
+            "success": True,
+            "code": outcome["code"],
+            "class_name": outcome["class_name"],
+            "provider": model_spec["provider"],
+            "model": model,
+            "prompt_mode": prompt_mode,
+            "attempts": outcome["attempts"],
+            "verified": bool(outcome.get("verified", True)),
+        }
+        if outcome.get("summary"):
+            payload["summary"] = outcome["summary"]
+        return JSONResponse(content=payload)
 
     content: Dict[str, Any] = {
         "success": False,
         "error": outcome["error"],
+        "provider": model_spec["provider"],
+        "model": model,
         "attempts": outcome.get("attempts"),
     }
     if outcome.get("code") is not None:
@@ -883,10 +1023,10 @@ async def dataset_preview(
 async def run_backtest(
     strategy_code: str = Form(""),
     train_ratio: float = Form(0.75),
-    mode: str = Form("OPTIMIZE"),
+    mode: str = Form("SIMPLE"),
     initial_capital: float = Form(10000.0),
-    short_window: int = Form(50),
-    long_window: int = Form(200),
+    short_window: Optional[int] = Form(None),
+    long_window: Optional[int] = Form(None),
     opt_short_min: int = Form(10),
     opt_short_max: int = Form(100),
     opt_short_step: int = Form(10),
@@ -896,11 +1036,14 @@ async def run_backtest(
     fee_rate: float = Form(0.001),
     commission_rate: float = Form(0.001),
     slippage_pct: float = Form(0.0005),
+    funding_rate: float = Form(0.0),
     stop_loss_pct: float = Form(0.0),
     take_profit_pct: float = Form(0.0),
-    hard_stop_loss_pct: float = Form(0.03),
-    position_size_fraction: float = Form(0.2),
-    use_regime_filter: bool = Form(True),
+    hard_stop_loss_pct: float = Form(0.0),
+    position_size_fraction: float = Form(1.0),
+    use_regime_filter: bool = Form(False),
+    allow_short: bool = Form(False),
+    execution_timing: str = Form("next_open"),
     optimization_algo: str = Form("RANDOM"),
     objective_metric: str = Form("Total Return"),
     opt_iterations: int = Form(50),
@@ -912,7 +1055,7 @@ async def run_backtest(
     start_date: str = Form(""),
     end_date: str = Form(""),
     fail_on_irregular_intervals: bool = Form(False),
-    file: UploadFile = File(None)
+    file: UploadFile = File(None),
 ):
     try:
         resolved_cache_selection = ""
@@ -925,6 +1068,12 @@ async def run_backtest(
         if file is not None and file.filename:
             file.file.seek(0)
             raw_df = pd.read_csv(file.file)
+            # Handle headerless 12-column Binance exports uploaded directly in Backtest Hub
+            if len(raw_df.columns) == 12 and all(
+                str(c).replace(".", "", 1).replace("-", "", 1).isdigit() for c in raw_df.columns[:5]
+            ):
+                file.file.seek(0)
+                raw_df = pd.read_csv(file.file, header=None)
             raw_df = normalize_raw_csv_before_datahandler(raw_df)
             original_name = os.path.basename(file.filename)
             filepath = os.path.join("data", original_name)
@@ -957,11 +1106,11 @@ async def run_backtest(
                 high = np.maximum(base, close) + np.abs(np.random.randn(1000))
                 low = np.minimum(base, close) - np.abs(np.random.randn(1000))
                 pd.DataFrame({
-                    'timestamp': dates, 
-                    'open': base, 
-                    'high': high, 
-                    'low': low, 
-                    'close': close, 
+                    'timestamp': dates,
+                    'open': base,
+                    'high': high,
+                    'low': low,
+                    'close': close,
                     'volume': 1000 + np.random.randn(1000) * 100
                 }).to_csv(filepath, index=False)
             dh.load_data(filepath)
@@ -988,7 +1137,7 @@ async def run_backtest(
             )
             if filtered_rows == 0:
                 raise ValueError("No data found in selected date range.")
-            min_required_bars = max(int(long_window), 50)
+            min_required_bars = max(int(long_window) if long_window is not None else 50, 30)
             if filtered_rows < min_required_bars:
                 raise ValueError(
                     f"Date range too short: {filtered_rows} candles available, "
@@ -1021,49 +1170,54 @@ async def run_backtest(
         }
         if not is_simple_mode and not is_optimize_mode:
             raise ValueError(f"Unsupported execution mode: {mode}")
-        
-        # 2. Compile user Strategy (with security validation)
+
+        # 2. Compile user Strategy (with AST validation + restricted builtins)
         if not strategy_code:
             raise ValueError("No strategy code provided.")
-        
+
         _validate_strategy_code(strategy_code)
-            
+
         exec_locals = {}
-        exec_globals = {'Strategy': Strategy, 'pd': pd, 'np': np}
-        
+        exec_globals = _build_strategy_exec_globals()
+
         exec(strategy_code, exec_globals, exec_locals)
         StrategyClass = None
         for name, obj in exec_locals.items():
             if isinstance(obj, type) and issubclass(obj, Strategy) and obj is not Strategy:
                 StrategyClass = obj
                 break
-                
+
         if not StrategyClass:
             raise ValueError("Invalid Code: No Strategy class found inheriting from core Strategy.")
-            
+
         strategy_instance = StrategyClass()
-        if hasattr(strategy_instance, 'short_window'):
-            strategy_instance.short_window = short_window
-        if hasattr(strategy_instance, 'long_window'):
-            strategy_instance.long_window = long_window
+        # Only override __init__ defaults when explicitly passed by the caller
+        if short_window is not None and hasattr(strategy_instance, "short_window"):
+            strategy_instance.short_window = int(short_window)
+        if long_window is not None and hasattr(strategy_instance, "long_window"):
+            strategy_instance.long_window = int(long_window)
 
         # 3. Engine setup
         engine = BacktestEngine(
-            data_handler=dh, 
+            data_handler=dh,
             initial_capital=initial_capital,
             fee_rate=fee_rate,
             commission_rate=commission_rate,
             slippage_pct=slippage_pct,
+            funding_rate=funding_rate,
             stop_loss_pct=stop_loss_pct,
             take_profit_pct=take_profit_pct,
             hard_stop_loss_pct=hard_stop_loss_pct,
             position_size_fraction=position_size_fraction,
             use_regime_filter=use_regime_filter,
+            allow_short=allow_short,
+            execution_timing=execution_timing,
         )
         engine.set_strategy(strategy_instance)
-        
+
         # 4. Optimization
         best_params_found = None
+        eval_start_idx = 0
         if is_optimize_mode:
             train_data, test_data = dh.walk_forward_split(train_ratio)
             if optimization_algo == "GRID":
@@ -1074,34 +1228,58 @@ async def run_backtest(
                 opt.mutation_rate = ga_mutation_rate
             else:
                 opt = RandomSearchOptimizer(engine, objective_metric=objective_metric, iterations=opt_iterations, early_stopping_rounds=early_stopping_rounds)
-                
-            if hasattr(strategy_instance, 'rsi_period'):
-                # MomentumV2Strategy: explicit RSI search space for random/grid/GA optimizers.
-                space = {'rsi_period': range(5, 31)}
-            else:
-                ss = max(int(opt_short_step), 1)
-                ls = max(int(opt_long_step), 1)
+
+            ss = max(int(opt_short_step), 1)
+            ls = max(int(opt_long_step), 1)
+            if hasattr(strategy_instance, "rsi_period"):
+                space = {"rsi_period": range(5, 31)}
+            elif hasattr(strategy_instance, "fast_ema") and hasattr(strategy_instance, "slow_ema"):
                 space = {
-                    "short_window": range(int(opt_short_min), int(opt_short_max), ss),
-                    "long_window": range(int(opt_long_min), int(opt_long_max), ls),
+                    "fast_ema": range(max(int(opt_short_min), 2), max(int(opt_short_max), 3), ss),
+                    "slow_ema": range(max(int(opt_long_min), 5), max(int(opt_long_max), 6), ls),
+                }
+            elif hasattr(strategy_instance, "bb_window") and hasattr(strategy_instance, "bb_std"):
+                space = {
+                    "bb_window": range(10, 51, 5),
+                    "bb_std": [1.5, 1.75, 2.0, 2.25, 2.5, 3.0],
+                }
+            else:
+                space = {
+                    "short_window": range(max(int(opt_short_min), 2), max(int(opt_short_max), 3), ss),
+                    "long_window": range(max(int(opt_long_min), 5), max(int(opt_long_max), 6), ls),
                 }
             opt.set_search_space(space)
             best_params, best_score = opt.optimize(train_data)
             best_params_found = best_params
             if best_params:
                 strategy_instance.set_parameters(best_params)
-            backtest_data = test_data
+
+            # Prepend warmup candles from train_data tail so out-of-sample indicators are warm from bar 0
+            warmup_bars = min(len(train_data), 250)
+            if warmup_bars > 0:
+                backtest_data = pd.concat(
+                    [train_data.iloc[-warmup_bars:], test_data], ignore_index=True
+                )
+                eval_start_idx = warmup_bars
+            else:
+                backtest_data = test_data
+                eval_start_idx = 0
             mode_label = "Hyper-optimization + Backtest"
         else:
             # Simple Backtest consumes the full filtered dataset (no walk-forward split).
             backtest_data = dh.data.copy()
             mode_label = "Simple Backtest"
 
-        logger.info("[Backtest] Execution mode=%s rows_to_process=%s", mode_label, len(backtest_data))
-            
-        # 5. Out of Sample Run
-        final_balance = engine.run_simulation(backtest_data)
-        
+        logger.info(
+            "[Backtest] Execution mode=%s rows_to_process=%s warmup=%s",
+            mode_label,
+            len(backtest_data) - eval_start_idx,
+            eval_start_idx,
+        )
+
+        # 5. Out of Sample / Full Run
+        final_balance = engine.run_simulation(backtest_data, eval_start_idx=eval_start_idx)
+
         # 6. Metrics & Reporting
         rg = ReportGenerator(engine.equity_curve, initial_capital=initial_capital, trade_log=engine.trade_log)
         metrics = rg.calculate_metrics()
@@ -1109,14 +1287,14 @@ async def run_backtest(
         resolved_ticker = _resolve_backtest_ticker_for_save(dh, ticker_arg, filepath)
 
         run_config = {
-            "config_version": 1,
+            "config_version": 2,
             "strategy_class": StrategyClass.__name__,
             "strategy_code": strategy_code,
             "mode": mode,
             "train_ratio": train_ratio,
             "initial_capital": initial_capital,
-            "short_window": short_window,
-            "long_window": long_window,
+            "short_window": getattr(strategy_instance, "short_window", short_window),
+            "long_window": getattr(strategy_instance, "long_window", long_window),
             "opt_short_min": opt_short_min,
             "opt_short_max": opt_short_max,
             "opt_short_step": opt_short_step,
@@ -1126,11 +1304,14 @@ async def run_backtest(
             "fee_rate": fee_rate,
             "commission_rate": commission_rate,
             "slippage_pct": slippage_pct,
+            "funding_rate": funding_rate,
             "stop_loss_pct": stop_loss_pct,
             "take_profit_pct": take_profit_pct,
             "hard_stop_loss_pct": hard_stop_loss_pct,
             "position_size_fraction": position_size_fraction,
             "use_regime_filter": use_regime_filter,
+            "allow_short": allow_short,
+            "execution_timing": execution_timing,
             "optimization_algo": optimization_algo,
             "objective_metric": objective_metric,
             "opt_iterations": opt_iterations,
@@ -1278,21 +1459,29 @@ def get_analytics():
             }
         )
 
-    # Build return series per strategy from latest available curve.
+    # Build return & normalized equity series per strategy from latest available curve.
     aligned_returns = {}
+    normalized_curves = {}
     for name in strategies:
         curve_path = grouped[name]["latest_curve_path"]
         df = _load_exec_series(curve_path)
         if df.empty or "timestamp" not in df.columns or "equity" not in df.columns:
             continue
         df = df[["timestamp", "equity"]].copy()
-        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+        df["equity"] = pd.to_numeric(df["equity"], errors="coerce")
         df.dropna(subset=["timestamp", "equity"], inplace=True)
         if df.empty:
             continue
         df.sort_values("timestamp", inplace=True)
-        df["ret"] = df["equity"].pct_change()
-        aligned_returns[name] = df.set_index("timestamp")["ret"].dropna()
+        df = df.drop_duplicates(subset=["timestamp"], keep="last")
+        ret_s = df["equity"].pct_change().replace([np.inf, -np.inf], np.nan)
+        aligned_returns[name] = df.set_index("timestamp").assign(ret=ret_s)["ret"].dropna()
+        first_eq = float(df["equity"].iloc[0])
+        if first_eq > 0:
+            # Normalize each strategy curve to $10,000 base and resample to <=200 points for Portfolio Simulator
+            norm_s = (df.set_index("timestamp")["equity"] / first_eq) * 10000.0
+            normalized_curves[name] = norm_s
 
     corr_matrix = []
     if len(aligned_returns) >= 2:
@@ -1307,13 +1496,31 @@ def get_analytics():
             for y in strategies:
                 corr_matrix.append({"x": x, "y": y, "value": 1.0 if x == y else 0.0})
 
-    # Monte Carlo from latest strategy curve returns (fallback to small random walk).
+    # Real aligned strategy curves (re-indexed onto common progress steps 0..99) for Portfolio Simulator
+    portfolio_curves: List[Dict[str, Any]] = []
+    if normalized_curves:
+        n_steps = 100
+        for step in range(n_steps):
+            pt: Dict[str, Any] = {"step": step}
+            for name, series in normalized_curves.items():
+                vals = series.to_numpy(dtype=float)
+                if len(vals) == 1:
+                    pt[name] = round(float(vals[0]), 2)
+                else:
+                    idx = int(round(step * (len(vals) - 1) / (n_steps - 1)))
+                    pt[name] = round(float(vals[idx]), 2)
+            portfolio_curves.append(pt)
+
+    # Monte Carlo bootstrap from latest strategy curve returns (finite returns only).
     mc_paths = [{"step": step} for step in range(100)]
     rng = np.random.RandomState(42)
     source_returns = None
     if aligned_returns:
         longest_name = max(aligned_returns.keys(), key=lambda n: len(aligned_returns[n]))
-        source_returns = aligned_returns[longest_name].values
+        vals = aligned_returns[longest_name].to_numpy(dtype=float)
+        vals = vals[np.isfinite(vals)]
+        if len(vals) > 0:
+            source_returns = vals
     for path_id in range(20):
         equity = 10000.0
         for step in range(100):
@@ -1321,8 +1528,8 @@ def get_analytics():
                 sampled_ret = float(rng.choice(source_returns))
             else:
                 sampled_ret = float(rng.normal(0.0005, 0.01))
-            equity *= (1 + sampled_ret)
-            mc_paths[step][f"path_{path_id}"] = equity
+            equity = max(equity * (1.0 + sampled_ret), 0.0)
+            mc_paths[step][f"path_{path_id}"] = round(equity, 2)
 
     return JSONResponse(
         content=_sanitize_for_json(
@@ -1330,6 +1537,7 @@ def get_analytics():
                 "scatter": scatter_data,
                 "correlation": corr_matrix,
                 "monte_carlo": mc_paths,
+                "portfolio_curves": portfolio_curves,
                 "portfolio_strategies": strategies,
                 "excluded_strategies": sorted(excluded),
             }
@@ -1407,6 +1615,7 @@ async def run_ingestion(
     fail_on_irregular_intervals: bool = Form(False),
     files: List[UploadFile] = File(default=[]),
 ):
+    temp_paths: List[str] = []
     try:
         jump = max_close_jump_pct if max_close_jump_pct > 0 else None
         pipeline = IngestionPipeline(
@@ -1425,7 +1634,6 @@ async def run_ingestion(
                     content={"status": "ERROR", "message": "At least one CSV file is required."},
                 )
             os.makedirs("data/db/temp", exist_ok=True)
-            temp_paths: List[str] = []
             for upload in uploads:
                 safe_name = os.path.basename(upload.filename)
                 temp_path = os.path.join("data/db/temp", f"{uuid.uuid4().hex}_{safe_name}")
@@ -1454,6 +1662,13 @@ async def run_ingestion(
     except Exception as e:
         logger.exception("Ingestion pipeline failed: %s", e)
         return JSONResponse(content={"status": "ERROR", "message": str(e)})
+    finally:
+        for tp in temp_paths:
+            try:
+                if os.path.exists(tp):
+                    os.unlink(tp)
+            except OSError:
+                pass
 
 def _dashboard_response_from_saved(session: Session, execution_id: int) -> Dict[str, Any]:
     """Rebuild dashboard JSON from persisted curves (UC2)."""
@@ -1474,6 +1689,16 @@ def _dashboard_response_from_saved(session: Session, execution_id: int) -> Dict[
             rec = {k: (str(v) if k == "timestamp" and v is not None else v) for k, v in row.items()}
             trade_records.append(rec)
     init_cap = float(bt.initial_capital or 10000.0)
+    # Synthesize benchmark_equity for older persisted runs that didn't store it
+    if equity_records and "benchmark_equity" not in equity_records[0] and "close" in equity_records[0]:
+        try:
+            first_c = float(equity_records[0]["close"])
+            if first_c > 0 and math.isfinite(first_c):
+                for rec in equity_records:
+                    c = float(rec.get("close", first_c))
+                    rec["benchmark_equity"] = init_cap * (c / first_c)
+        except (TypeError, ValueError):
+            pass
     rg = ReportGenerator(equity_records, initial_capital=init_cap, trade_log=trade_records)
     rg.calculate_metrics()
     metrics = rg.metrics

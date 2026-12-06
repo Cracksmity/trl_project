@@ -23,6 +23,7 @@ def test_normalize_raw_csv_kaggle_open_time():
     out = normalize_raw_csv_before_datahandler(raw)
     assert "timestamp" in out.columns
     assert "Open time" not in out.columns
+    assert out["timestamp"].iloc[0].year == 2024
 
 
 def test_build_dataset_preview_payload_valid():

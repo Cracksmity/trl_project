@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Literal, Optional
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from core.ai_strategy_generator import AI_MODEL_VALUES
 from strategies.predefined_strategies import STRATEGY_TEMPLATE_CODE
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
@@ -25,7 +26,7 @@ DEFAULT_GENERIC_USER_PROMPT = (
 )
 
 STRATEGY_FAMILY_VALUES = ("auto", "mean_reversion", "trend", "momentum", "breakout")
-OPENAI_MODEL_VALUES = ("gpt-5.5", "o3", "gpt-4o-mini")
+OPENAI_MODEL_VALUES = AI_MODEL_VALUES
 TIMEFRAME_PATTERN = re.compile(
     r"^(?:\d+[mM]|\d+[hH]|\d+[dD]|1H|4H|1D|15M|5M|1M)$"
 )
@@ -64,7 +65,10 @@ class GenerateAiStrategyRequest(BaseModel):
     risk_notes: Optional[str] = None
     cache_file: Optional[str] = None
     include_few_shot: bool = True
-    model: Optional[str] = Field(default=None, description="OpenAI chat model id")
+    model: Optional[str] = Field(
+        default=None,
+        description="AI model id (gemini-4-hydrogen, gpt-6.1-terra, gpt-6.2-sol)",
+    )
 
     @field_validator("model")
     @classmethod

@@ -264,6 +264,16 @@ class DataHandler:
 
         before_len = len(self.data)
         self.data = self.data.dropna(subset=numeric_cols).reset_index(drop=True)
+        # Drop rows with non-positive prices or inverted high/low candles
+        valid_ohlc = (
+            (self.data["open"] > 0)
+            & (self.data["high"] > 0)
+            & (self.data["low"] > 0)
+            & (self.data["close"] > 0)
+            & (self.data["high"] >= self.data["low"])
+            & (self.data["volume"] >= 0)
+        )
+        self.data = self.data.loc[valid_ohlc].reset_index(drop=True)
         dropped = before_len - len(self.data)
         self.last_invalid_ohlc_dropped = dropped
         if dropped > 0:
@@ -276,12 +286,15 @@ class DataHandler:
         else:
             self.last_close_jump_outliers_dropped = 0
 
-        initial_nans = self.data.isnull().sum().sum()
+        initial_nans = int(self.data[numeric_cols].isnull().sum().sum())
         self.missing_values = initial_nans
-        
+
         if initial_nans > 0:
             raise ValueError(f"ValueError: Data contains {initial_nans} missing values. Please clean your dataset before backtesting.")
-        
+
+        if self.data.empty:
+            raise ValueError("ValueError: No valid OHLCV rows remained after data cleaning.")
+
         self.cleaned_rows = len(self.data)
 
     def _drop_implausible_close_jumps(self, max_move_pct: float = 1.0) -> None:

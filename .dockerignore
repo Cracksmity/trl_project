@@ -1,0 +1,56 @@
+# Version control & IDE
+.git/
+.github/
+.idea/
+.vscode/
+*.code-workspace
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+.ci-venv/
+.ci-venv2/
+venv/
+ENV/
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Frontend build artifacts (built inside web.Dockerfile)
+frontend/node_modules/
+frontend/dist/
+
+# Runtime data & local datasets (persisted via Docker volume)
+data/db/*.db
+data/db/lifecycle_meta.json
+data/db/cache/*
+data/db/partitions/*
+data/db/temp/*
+data/results/*
+CSV/
+data/*.csv
+!data/test_datasets/
+
+# Tests, docs & local tooling
+tests/
+docs/
+TRL_UC*.pdf
+temp_pdf.txt
+read_pdf.py
+generate_test_data.py
+run_test.py
+test_api.py
+test_engine.py
+Gemini_Generated_Image_.*
+svgviewer-output.svg
+logo.png

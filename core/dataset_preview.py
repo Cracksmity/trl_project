@@ -22,7 +22,7 @@ def normalize_raw_csv_before_datahandler(raw_df: pd.DataFrame) -> pd.DataFrame:
     raw_df.columns = [str(c).replace("\ufeff", "").strip() for c in raw_df.columns]
     if "Open time" in raw_df.columns or "open_time" in raw_df.columns:
         src_col = "Open time" if "Open time" in raw_df.columns else "open_time"
-        dt_series = pd.to_datetime(raw_df[src_col], errors="coerce", utc=True).dt.floor("s")
+        dt_series = DataHandler._parse_timestamp_series(raw_df[src_col]).dt.floor("s")
         raw_df["datetime"] = dt_series
         raw_df = raw_df.drop(columns=[src_col])
         raw_df = raw_df.set_index("datetime", drop=False)

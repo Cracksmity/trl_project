@@ -1,10 +1,13 @@
+import ipaddress
 import os
 import re
+import socket
 import tempfile
 import time
 from pathlib import Path
 from io import StringIO
 from typing import Dict, Any, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -27,25 +30,106 @@ BINANCE_RAW_COLUMNS = [
     "ignore",
 ]
 
+_KNOWN_HEADER_TOKENS = {
+    "timestamp",
+    "open_time",
+    "open time",
+    "date",
+    "datetime",
+    "time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+}
+
+
+def _csv_has_header(path: str) -> bool:
+    """Detect whether a CSV starts with a column header row vs headerless Binance OHLCV."""
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        first_line = ""
+        for line in f:
+            if line.strip():
+                first_line = line.strip()
+                break
+    if not first_line:
+        return False
+    cells = [c.strip().strip('"').strip("'").lower() for c in first_line.split(",")]
+    if any(c in _KNOWN_HEADER_TOKENS for c in cells):
+        return True
+    # If the first cell parses as a pure number (epoch timestamp), it is headerless.
+    try:
+        float(cells[0])
+        return False
+    except ValueError:
+        # Could still be an ISO datetime row without header; check if cells 1..4 are numeric
+        if len(cells) >= 5:
+            try:
+                for c in cells[1:5]:
+                    float(c)
+                return False
+            except ValueError:
+                return True
+        return True
+
+
+def _validate_http_url(url: str) -> str:
+    """Prevent SSRF by only allowing public http(s) endpoints."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are allowed.")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Invalid URL: missing hostname.")
+    if host.lower() in ("localhost", "localhost.localdomain"):
+        raise ValueError("Access to localhost URLs is not allowed.")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as e:
+        raise ValueError(f"Could not resolve hostname '{host}': {e}") from e
+    for info in infos:
+        ip_str = info[4][0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Blocked URL resolving to non-public IP address ({ip_str}).")
+    return url.strip()
+
 
 def merge_binance_csv_paths(paths: List[str]) -> pd.DataFrame:
     """
-    Read headerless Binance CSV exports, assign standard columns, concat, and sort by open_time.
+    Read one or more CSV exports (headerless 12-column Binance exports in ms/us/s OR
+    standard headered OHLCV CSVs), normalize schema, parse timestamps safely across
+    epoch units (s/ms/us/ns) and ISO dates, concat, and sort chronologically.
     """
     if not paths:
         raise ValueError("At least one CSV path is required for merge.")
     frames = []
     for path in paths:
-        df = pd.read_csv(path, header=None, names=BINANCE_RAW_COLUMNS)
+        if _csv_has_header(path):
+            df = pd.read_csv(path)
+        else:
+            df = pd.read_csv(path, header=None)
+            if len(df.columns) == 12:
+                df.columns = BINANCE_RAW_COLUMNS
+            elif len(df.columns) >= 6:
+                base_cols = ["timestamp", "open", "high", "low", "close", "volume"]
+                extra = [f"col_{i}" for i in range(6, len(df.columns))]
+                df.columns = base_cols + extra
+        df = DataHandler._normalize_market_schema(df, filepath=path)
+        df["timestamp"] = DataHandler._parse_timestamp_series(df["timestamp"])
         frames.append(df)
     merged = pd.concat(frames, ignore_index=True)
-    open_time = pd.to_datetime(merged["open_time"], unit="ms", errors="coerce")
-    if open_time.isna().any():
-        open_time = pd.to_datetime(merged["open_time"], errors="coerce")
-    merged["open_time"] = open_time
-    merged = merged.dropna(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
+    merged = merged.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
     if merged.empty:
-        raise ValueError("No valid rows after merging Binance CSV files.")
+        raise ValueError("No valid rows after merging CSV files.")
     return merged
 
 
@@ -88,16 +172,22 @@ class LocalCSVExtractor(BaseExtractor):
 
 class HTTPExtractor(BaseExtractor):
     def extract(self, source_uri: str) -> pd.DataFrame:
-        print(f"Extracting HTTP_URL from {source_uri}")
+        safe_url = _validate_http_url(source_uri)
+        print(f"Extracting HTTP_URL from {safe_url}")
         last_err: Optional[Exception] = None
         for attempt in range(3):
             try:
-                response = requests.get(source_uri, timeout=45)
+                response = requests.get(safe_url, timeout=45, allow_redirects=False)
+                if 300 <= response.status_code < 400 and response.headers.get("Location"):
+                    redirect_url = _validate_http_url(response.headers["Location"])
+                    response = requests.get(redirect_url, timeout=45, allow_redirects=False)
                 response.raise_for_status()
                 csv_data = StringIO(response.text)
                 df = pd.read_csv(csv_data)
                 df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
                 return df
+            except ValueError:
+                raise
             except Exception as e:
                 last_err = e
                 if attempt < 2:

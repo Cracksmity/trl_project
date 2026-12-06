@@ -1,0 +1,95 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-trl
+  cancel-in-progress: false
+
+# Mínimo privilegio: GITHUB_TOKEN solo lee el repo; el deploy usa llave SSH forced-command.
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify backend & frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+      - name: Run backend tests
+        run: python -m pytest -m "not slow" --tb=short -q
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+  deploy:
+    name: Deploy to VPS (trl.cracksmity.dev)
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://trl.cracksmity.dev
+    steps:
+      - name: Check deploy secrets
+        id: check_secrets
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          if [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ] || [ -z "$HOST" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::Faltan secretos DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS o DEPLOY_HOST (ver docs/DEPLOY_VPS.md)."
+              exit 1
+            fi
+            echo "::notice::Deploy omitido: aún no están configurados DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS y DEPLOY_HOST (ver docs/DEPLOY_VPS.md)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Desplegar en el VPS
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # La llave está restringida en el VPS a ejecutar ~/bin/deploy-trl.sh.
+          # Keepalive evita cortes durante el build de Docker (pandas/pyarrow/vite).
+          ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=12 "administrator@$HOST" deploy
+
+      - name: Verificar el sitio en vivo
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: |
+          for i in $(seq 1 12); do
+            api_code=$(curl -s -o /dev/null -w '%{http_code}' https://trl.cracksmity.dev/api/status || echo 000)
+            web_code=$(curl -s -o /dev/null -w '%{http_code}' https://trl.cracksmity.dev/ || echo 000)
+            if [ "$api_code" = "200" ] && [ "$web_code" = "200" ]; then
+              echo "✓ trl.cracksmity.dev responde 200 (UI + API)"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "✗ Verificación falló: UI=$web_code API=$api_code" >&2
+          exit 1

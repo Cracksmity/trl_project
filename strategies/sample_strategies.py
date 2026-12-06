@@ -41,12 +41,13 @@ class RSIMeanReversion(Strategy):
         self.overbought_threshold = overbought_threshold
 
     def calculate_rsi(self, series: pd.Series, period: int) -> pd.Series:
+        p = max(int(period), 2)
         delta = series.diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        rs = gain / loss
-        rsi = 100 - (100 / (1 + rs))
-        return rsi
+        gain = delta.clip(lower=0.0).ewm(alpha=1.0 / p, min_periods=p, adjust=False).mean()
+        loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / p, min_periods=p, adjust=False).mean()
+        rs = gain / loss.replace(0.0, np.nan)
+        rsi = 100.0 - (100.0 / (1.0 + rs))
+        return rsi.where(loss != 0.0, np.where(gain > 0.0, 100.0, 50.0))
 
     def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
         df = data.copy()

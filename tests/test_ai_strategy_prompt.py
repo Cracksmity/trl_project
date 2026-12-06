@@ -130,11 +130,16 @@ def test_ticker_normalized_uppercase():
     assert req.ticker == "BTC"
 
 
-def test_model_accepts_allowed_values():
-    req = GenerateAiStrategyRequest(model="o3")
-    assert req.model == "o3"
+@pytest.mark.parametrize(
+    "model_id",
+    ["gemini-4-hydrogen", "gpt-6.1-terra", "gpt-6.2-sol"],
+)
+def test_model_accepts_allowed_values(model_id):
+    req = GenerateAiStrategyRequest(model=model_id)
+    assert req.model == model_id
 
 
-def test_model_validation_rejects_invalid():
+@pytest.mark.parametrize("bad_model", ["gpt-4", "gpt-4o", "gpt-4o-mini", "o3", "gpt-5.5"])
+def test_model_validation_rejects_invalid_and_deprecated(bad_model):
     with pytest.raises(ValueError, match="model"):
-        GenerateAiStrategyRequest(model="gpt-4")
+        GenerateAiStrategyRequest(model=bad_model)

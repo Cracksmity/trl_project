@@ -1,0 +1,38 @@
+# Trading Research Lab — Portable Docker Compose stack
+# Local run:  docker compose up -d --build  -> http://127.0.0.1:8080
+# VPS run:    docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml up -d --build
+name: trl
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: deploy/api.Dockerfile
+    image: trl-api:${GIT_SHA:-latest}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TRL_CORS_ORIGINS: ${TRL_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+      AI_DEFAULT_MODEL: ${AI_DEFAULT_MODEL:-gemini-4-hydrogen}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
+    volumes:
+      - trl_db:/app/data/db
+      - trl_results:/app/data/results
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/web.Dockerfile
+    image: trl-web:${GIT_SHA:-latest}
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  trl_db:
+  trl_results:

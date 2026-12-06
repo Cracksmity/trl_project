@@ -4,32 +4,39 @@
 
 # TRL Backtesting Lab
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-trl.cracksmity.dev-6366f1?style=flat)](https://trl.cracksmity.dev/)
 [![CI](https://github.com/Cracksmity/trl_project/actions/workflows/ci.yml/badge.svg)](https://github.com/Cracksmity/trl_project/actions/workflows/ci.yml)
+[![Deploy](https://github.com/Cracksmity/trl_project/actions/workflows/deploy.yml/badge.svg)](https://github.com/Cracksmity/trl_project/actions/workflows/deploy.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Plataforma de **backtesting**, **ingesta de datos**, **optimización de parámetros**, **analytics** y **comparación** de estrategias de trading. API en **FastAPI**, UI en **React + Vite**, persistencia en **SQLite** y **Parquet**.
+Plataforma de **backtesting**, **ingesta de datos**, **optimización de parámetros**, **analytics** y **comparación** de estrategias de trading. API en **FastAPI**, UI en **React + Vite**, persistencia en **SQLite (WAL)** y **Parquet**.
+
+**Demo pública en vivo:** [https://trl.cracksmity.dev/](https://trl.cracksmity.dev/) *(precargada con 4 datasets de mercado — BTC, ETH, AAPL y SOL — y 4 backtests de muestra listos para explorar).*
 
 > **Disclaimer:** Herramienta educativa y de investigación. No constituye asesoría financiera ni recomendación de inversión.
 
 ## Características
 
 - Backtest simple y walk-forward con motor propio (`core/engine.py`)
-- Optimización: Random Search, Grid Search, Algoritmo Genético
-- Pipeline de ingesta (CSV local, URL HTTP) con particionado Parquet
-- Dashboard de analytics, historial de ejecuciones y exportación (CSV / Excel)
-- Strategy Lab con plantillas y generación opcional vía OpenAI
+- Optimización: Random Search, Grid Search y Algoritmo Genético para 4 familias de parámetros (`short_window`/`long_window`, `rsi_period`, `fast_ema`/`slow_ema`, `bb_window`/`bb_std`)
+- Pipeline de ingesta (CSV local / Binance multi-archivo, URL HTTP) con particionado y caché Parquet
+- Dashboard de analytics (Scatter riesgo/retorno, matriz de correlación, Monte Carlo, simulador de portafolio), historial de ejecuciones y exportación (HTML / CSV / Excel)
+- **Strategy Lab con IA multi-proveedor**: generación opcional con **Google Gemini** (`gemini-4-hydrogen`, por defecto) y **OpenAI** (`gpt-6.1-terra`, `gpt-6.2-sol`), Structured Outputs y bucle de auto-reparación verificado en 3 etapas (AST + seguridad del sandbox + *smoke test* OHLCV)
+- Despliegue listo con **Docker Compose**, modo demo público endurecido (`TRL_DEMO_MODE`) y CI/CD en GitHub Actions
 
-### Hyper-optimization (alcance)
+## Inicio rápido con Docker
 
-El optimizador del backend solo baraja **`short_window` / `long_window`** o **`rsi_period`** (ver `api/main.py`, rama OPTIMIZE). Las plantillas con otros parámetros (`bb_window`, `fast_ema`, etc.) deben ejecutarse en **Simple Backtest**.
+```bash
+cp .env.example .env
+# Opcional: agrega GEMINI_API_KEY y/o OPENAI_API_KEY en .env
+docker compose up -d --build
+```
 
-La UI de Backtest Hub **no permite seleccionar** Hyper-optimization si el código en Strategy Lab no cumple el contrato (`__init__` + `set_parameters` para medias o RSI). Para demo: estrategia por defecto (CustomStrategy, medias) o plantilla **MomentumV2** (RSI).
+Abre `http://127.0.0.1:8080`. Para desplegar en VPS con Nginx y CI/CD, ver [`docs/DEPLOY_VPS.md`](docs/DEPLOY_VPS.md).
 
-Roadmap (espacios de búsqueda por tipo de estrategia): ver [`docs/prompt-approach-b-hyper-optimization.md`](docs/prompt-approach-b-hyper-optimization.md) — prompt en inglés para un agente de implementación futura.
+## Inicio rápido local (sin claves de IA)
 
-## Inicio rápido (sin OpenAI)
-
-La mayoría de funciones **no requieren** clave de OpenAI. Solo `/api/generate_ai_strategy` la necesita.
+La mayoría de funciones **no requieren** claves de IA. Solo `/api/generate_ai_strategy` las necesita.
 
 ### 1) Backend
 
@@ -53,7 +60,7 @@ Abre la URL que indique Vite (por defecto `http://localhost:5173`). El proxy de 
 
 ### 3) Datos de ejemplo
 
-Tras clonar, usa un CSV de muestra en el UI (carga de archivo) o en ingesta:
+Tras clonar, usa un CSV de muestra en el UI (carga de archivo) o activa `TRL_AUTO_SEED=true` al arrancar para precargar los 4 caches y backtests de muestra:
 
 - `data/test_datasets/bull_market_btc.csv`
 - `data/test_datasets/bear_market_eth.csv`
@@ -62,19 +69,14 @@ Tras clonar, usa un CSV de muestra en el UI (carga de archivo) o en ingesta:
 
 Las carpetas `data/db/partitions/`, `data/db/cache/` y `data/results/` se crean en runtime; no se versionan datos locales ni la base SQLite.
 
-## Strategy Lab (OpenAI, opcional)
+## Strategy Lab (IA multi-proveedor, opcional)
 
 ```bash
 cp .env.example .env
-# Edita .env y define OPENAI_API_KEY
+# Define GEMINI_API_KEY (default: gemini-4-hydrogen) y/o OPENAI_API_KEY (gpt-6.1-terra, gpt-6.2-sol)
 ```
 
-PowerShell:
-
-```powershell
-$env:OPENAI_API_KEY = "your-key-here"
-uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
-```
+El backend carga `.env` automáticamente al iniciar (sin sobrescribir variables ya definidas en el entorno). Ver [`docs/AI_STRATEGY_GENERATOR.md`](docs/AI_STRATEGY_GENERATOR.md) para el detalle del verificador en 3 etapas.
 
 ## Pruebas
 
@@ -84,8 +86,10 @@ pytest -m "not slow"
 
 Pruebas lentas (SLA informativas): `pytest -m slow --durations=5`
 
-## Arquitectura
+## Arquitectura y documentación
 
+- Generador IA multi-proveedor: [`docs/AI_STRATEGY_GENERATOR.md`](docs/AI_STRATEGY_GENERATOR.md)
+- Despliegue en VPS y CI/CD: [`docs/DEPLOY_VPS.md`](docs/DEPLOY_VPS.md)
 - Diagramas por caso de uso: [`docs/sequences-presentation.md`](docs/sequences-presentation.md)
 - Detalle UC1–UC5: `docs/uc*-sequences.md`
 
@@ -97,6 +101,7 @@ Los PDFs SRS (`TRL_UC*.pdf`) **no están incluidos** en este repositorio públic
 |--------|------|
 | GET | `/api/status` |
 | GET | `/api/strategy-templates` |
+| GET | `/api/ai-models` |
 | POST | `/api/generate_ai_strategy` |
 | POST | `/api/backtest` |
 | GET | `/api/analytics` |
@@ -113,10 +118,11 @@ Los PDFs SRS (`TRL_UC*.pdf`) **no están incluidos** en este repositorio públic
 ```text
 trl_project/
 ├─ api/           # FastAPI
-├─ core/          # Motor, ingesta, optimización, reportes
-├─ strategies/    # Base de estrategias
-├─ db/            # Modelos SQLAlchemy
+├─ core/          # Motor, ingesta, optimización, IA, modo demo, reportes
+├─ strategies/    # Base y plantillas de estrategias
+├─ db/            # Modelos SQLAlchemy (SQLite WAL)
 ├─ frontend/      # React + Vite
+├─ deploy/        # Dockerfiles, Nginx, compose VPS y script de deploy
 ├─ tests/
 ├─ docs/
 └─ data/test_datasets/   # CSV de demo (versionados)
@@ -124,14 +130,8 @@ trl_project/
 
 ## Requisitos
 
-- Python 3.10+ (CI usa 3.11)
-- Node.js 18+ y npm
-
-## Portfolio / CV (bullets sugeridos)
-
-- Full-stack: FastAPI + React + SQLite/Parquet para plataforma de backtesting
-- Motor: simulación, walk-forward, optimización (Grid / Random / GA)
-- Calidad: suite `pytest`, diagramas de secuencia alineados a casos de uso
+- Python 3.10+ (CI y Docker usan 3.11)
+- Node.js 18+ y npm (CI y Docker usan 22)
 
 ## Licencia
 

@@ -49,6 +49,7 @@ export default function CompareRunsView({
   onClearAllExecutions,
   onExportComparisonCsv,
   onExportComparisonXlsx,
+  demoMode = false,
 }) {
   const filteredHistoricalRuns = useMemo(() => {
     const q = execStrategyFilter.trim().toLowerCase();
@@ -224,14 +225,16 @@ export default function CompareRunsView({
                       Open in dashboard
                       <span className="visually-hidden"> (Run #{run.id})</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn-outline btn-outline--danger"
-                      onClick={() => onDeleteExecution(run.id)}
-                    >
-                      Delete
-                      <span className="visually-hidden"> Run #{run.id}</span>
-                    </button>
+                    {!demoMode && (
+                      <button
+                        type="button"
+                        className="btn-outline btn-outline--danger"
+                        onClick={() => onDeleteExecution(run.id)}
+                      >
+                        Delete
+                        <span className="visually-hidden"> Run #{run.id}</span>
+                      </button>
+                    )}
                   </div>
                 </li>
               );
@@ -254,13 +257,15 @@ export default function CompareRunsView({
                 `Compare Selected (${selectedRuns.length})`
               )}
             </button>
-            <button
-              type="button"
-              className="btn-outline btn-outline--danger w-full"
-              onClick={onClearAllExecutions}
-            >
-              Clear all run history
-            </button>
+            {!demoMode && (
+              <button
+                type="button"
+                className="btn-outline btn-outline--danger w-full"
+                onClick={onClearAllExecutions}
+              >
+                Clear all run history
+              </button>
+            )}
           </div>
         </section>
 

@@ -170,6 +170,9 @@ class LocalCSVExtractor(BaseExtractor):
         return df
 
 
+MAX_HTTP_DOWNLOAD_BYTES = 20 * 1024 * 1024
+
+
 class HTTPExtractor(BaseExtractor):
     def extract(self, source_uri: str) -> pd.DataFrame:
         safe_url = _validate_http_url(source_uri)
@@ -177,15 +180,12 @@ class HTTPExtractor(BaseExtractor):
         last_err: Optional[Exception] = None
         for attempt in range(3):
             try:
-                response = requests.get(safe_url, timeout=45, allow_redirects=False)
-                if 300 <= response.status_code < 400 and response.headers.get("Location"):
-                    redirect_url = _validate_http_url(response.headers["Location"])
-                    response = requests.get(redirect_url, timeout=45, allow_redirects=False)
-                response.raise_for_status()
-                csv_data = StringIO(response.text)
-                df = pd.read_csv(csv_data)
-                df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
-                return df
+                with requests.get(safe_url, timeout=45, allow_redirects=False, stream=True) as response:
+                    if 300 <= response.status_code < 400 and response.headers.get("Location"):
+                        redirect_url = _validate_http_url(response.headers["Location"])
+                        with requests.get(redirect_url, timeout=45, allow_redirects=False, stream=True) as redir_resp:
+                            return self._read_bounded_csv(redir_resp)
+                    return self._read_bounded_csv(response)
             except ValueError:
                 raise
             except Exception as e:
@@ -193,6 +193,25 @@ class HTTPExtractor(BaseExtractor):
                 if attempt < 2:
                     time.sleep(1.5**attempt)
         raise ValueError(f"Failed to extract from HTTP_URL after retries: {last_err}")
+
+    @staticmethod
+    def _read_bounded_csv(response: requests.Response) -> pd.DataFrame:
+        response.raise_for_status()
+        chunks: List[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_HTTP_DOWNLOAD_BYTES:
+                raise ValueError(
+                    f"Remote CSV exceeds maximum allowed size ({MAX_HTTP_DOWNLOAD_BYTES // (1024 * 1024)} MB)."
+                )
+            chunks.append(chunk)
+        text_body = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+        df = pd.read_csv(StringIO(text_body))
+        df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+        return df
 
 
 class IngestionPipeline:

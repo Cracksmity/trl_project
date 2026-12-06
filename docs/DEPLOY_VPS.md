@@ -104,5 +104,8 @@ En GitHub → **Settings → Environments → `production`** (o **Repository sec
 ## Cuidados operativos
 
 - **No uses `--remove-orphans`** al correr `docker compose` en el VPS porque `deploy_espejo-net` es compartida con `proxy-nginx` y otros proyectos.
-- **Modo público vs. privado:** antes de publicar el enlace en `cracksmity.dev/es/`, considera restringir o proteger con Cloudflare Access / Basic Auth si dejas habilitada la ejecución de código arbitrario (`exec()`) o los endpoints `DELETE`.
+- **Modo demo público activo por defecto en VPS (`TRL_DEMO_MODE=true`, `TRL_AUTO_SEED=true`):**
+  - Al arrancar con base vacía, precarga automáticamente los 4 caches (`BTC`, `ETH`, `AAPL`, `SOL`) y 4 backtests de muestra para que Dashboard, Analytics y Compare Runs luzcan llenos de inmediato.
+  - Bloquea ejecución de código Python arbitrario (solo permite plantillas built-in y estrategias IA verificadas por el servidor), bloquea `DELETE` destructivos e ingesta persistente, limita iteraciones de optimización y uploads a 10 MB, y mantiene máximo `60` ejecuciones guardadas (`TRL_DEMO_MAX_RUNS`).
+  - Si prefieres uso privado completo (protegido detrás de Cloudflare Access), define `TRL_DEMO_MODE=false` en `~/trl_project/.env` y recrea `trl-api`.
 - **Prueba local con Docker:** en tu máquina puedes levantar todo con `docker compose up -d --build` y abrir `http://127.0.0.1:8080`.

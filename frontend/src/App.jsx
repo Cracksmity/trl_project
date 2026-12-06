@@ -69,6 +69,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('backtest');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const [demoMode, setDemoMode] = useState(false);
+  const [demoBannerDismissed, setDemoBannerDismissed] = useState(false);
 
   // Confirm Dialog state (replaces window.confirm)
   const [confirmState, setConfirmState] = useState({
@@ -318,9 +320,19 @@ export default function App() {
     await fetchPortfolioStrategies();
   }, [invalidateAnalytics, fetchAnalytics, fetchPortfolioStrategies]);
 
-  // Initial load of templates & recent runs
+  // Initial load of server mode, templates & recent runs
   useEffect(() => {
     const controller = new AbortController();
+    axios
+      .get(apiUrl('/api/status'), { signal: controller.signal })
+      .then((res) => {
+        if (res.data?.demo_mode) {
+          setDemoMode(true);
+        }
+      })
+      .catch(() => {
+        /* non-blocking */
+      });
     axios
       .get(apiUrl('/api/strategy-templates'), { signal: controller.signal })
       .then((res) => {
@@ -1158,7 +1170,9 @@ export default function App() {
         >
           <div>
             <p className="sidebar__eyebrow">Workspace</p>
-            <p className="sidebar__version">Laboratory v2.0</p>
+            <p className="sidebar__version">
+              Laboratory v2.0{demoMode ? ' · Demo' : ''}
+            </p>
           </div>
 
           <nav aria-label="Primary">
@@ -1228,6 +1242,35 @@ export default function App() {
         </aside>
 
         <main id="main-content" className="main-content scroll-surface" tabIndex={-1}>
+          {demoMode && !demoBannerDismissed && (
+            <div
+              className="glass-panel animate-fade-in"
+              role="status"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                padding: '10px 16px',
+                marginBottom: '16px',
+                borderColor: 'rgba(99, 102, 241, 0.35)',
+                background: 'rgba(99, 102, 241, 0.1)',
+                fontSize: '0.85rem',
+              }}
+            >
+              <span>
+                <strong>Public Demo Mode</strong> — 4 preloaded market datasets (BTC, ETH, AAPL, SOL) and showcase runs ready to explore. Built-in templates &amp; verified AI strategies can be backtested and optimized; destructive deletions and arbitrary Python edits are locked.
+              </span>
+              <button
+                type="button"
+                className="settings-drawer__close"
+                onClick={() => setDemoBannerDismissed(true)}
+                aria-label="Dismiss public demo notice"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {error && (
             <div className="glass-panel glass-panel--error animate-fade-in" role="alert">
               <div className="error-banner__header">
@@ -1277,8 +1320,10 @@ export default function App() {
                 clearIngestFiles={clearIngestFiles}
                 ingestResult={ingestResult}
                 isIngesting={isIngesting}
+                demoMode={demoMode}
                 onRunIngestion={runIngestion}
                 onOpenCacheSettings={() => openSettingsDrawer('cache')}
+                onNavigateBacktest={() => handleTabChange('backtest')}
               />
             )}
 
@@ -1295,6 +1340,7 @@ export default function App() {
                 onDismissAiMeta={() => setAiGeneratedMeta(null)}
                 selectedTemplatePortfolioEntry={selectedTemplatePortfolioEntry}
                 isAiGeneratingStrategy={isAiGeneratingStrategy}
+                demoMode={demoMode}
                 onOpenSaveModal={() => {
                   setSaveStrategyNameInput(aiGeneratedStrategyName || '');
                   setSaveStrategyModalOpen(true);
@@ -1414,6 +1460,7 @@ export default function App() {
                 onClearAllExecutions={handleClearAllExecutions}
                 onExportComparisonCsv={exportComparisonCsv}
                 onExportComparisonXlsx={exportComparisonXlsx}
+                demoMode={demoMode}
               />
             )}
           </Suspense>
@@ -1441,6 +1488,7 @@ export default function App() {
         formatFileSize={formatFileSize}
         runCount={historicalRuns.length}
         onClearAllExecutions={handleClearAllExecutions}
+        demoMode={demoMode}
       />
 
       <AiStrategyModal

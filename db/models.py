@@ -1,5 +1,5 @@
 import datetime
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, create_engine, text
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, create_engine, event, text
 from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
@@ -90,7 +90,18 @@ class PerformanceMetrics(Base):
     backtest = relationship("Backtest", back_populates="performance")
 
 def setup_database(db_url="sqlite:///trl_database.db"):
-    engine = create_engine(db_url)
+    connect_args = {"check_same_thread": False, "timeout": 15} if str(db_url).startswith("sqlite") else {}
+    engine = create_engine(db_url, connect_args=connect_args)
+    if engine.dialect.name == "sqlite":
+        @event.listens_for(engine, "connect")
+        def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL;")
+                cursor.execute("PRAGMA synchronous=NORMAL;")
+                cursor.execute("PRAGMA busy_timeout=5000;")
+            finally:
+                cursor.close()
     Base.metadata.create_all(engine)
     if engine.dialect.name == "sqlite":
         with engine.begin() as conn:

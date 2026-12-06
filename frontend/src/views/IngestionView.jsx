@@ -21,8 +21,10 @@ export default function IngestionView({
   clearIngestFiles,
   ingestResult,
   isIngesting,
+  demoMode = false,
   onRunIngestion,
   onOpenCacheSettings,
+  onNavigateBacktest,
 }) {
   const ingestFileRef = useRef(null);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -38,6 +40,24 @@ export default function IngestionView({
       <p className="page-subtitle">
         ETL module for extraction, transformation, validation, and caching.
       </p>
+
+      {demoMode && (
+        <div
+          className="glass-panel glass-panel--narrow mb-md"
+          role="status"
+          style={{
+            borderColor: 'rgba(245, 158, 11, 0.35)',
+            background: 'rgba(245, 158, 11, 0.08)',
+            fontSize: '0.875rem',
+          }}
+        >
+          Persistent warehouse ingestion is locked in public demo mode. You can immediately use the 4 preloaded market caches (BTC, ETH, AAPL, SOL) or upload a CSV directly in{' '}
+          <button type="button" className="btn-link" onClick={onNavigateBacktest}>
+            Backtest Hub
+          </button>
+          .
+        </div>
+      )}
 
       <form
         className="glass-panel glass-panel--narrow"
@@ -227,10 +247,12 @@ export default function IngestionView({
 
         <button
           type="submit"
-          disabled={isIngesting}
+          disabled={isIngesting || demoMode}
           className="btn-primary btn-primary--purple w-full mt-md"
         >
-          {isIngesting ? (
+          {demoMode ? (
+            'Disabled in Public Demo Mode'
+          ) : isIngesting ? (
             <>
               <LoadingSpinner label="Executing ingestion pipeline" />
               Executing Pipeline…

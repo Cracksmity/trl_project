@@ -10,6 +10,9 @@ services:
       TRL_CORS_ORIGINS: ${TRL_CORS_ORIGINS:-https://trl.cracksmity.dev}
       AI_DEFAULT_MODEL: ${AI_DEFAULT_MODEL:-gemini-4-hydrogen}
       UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
+      TRL_DEMO_MODE: ${TRL_DEMO_MODE:-true}
+      TRL_AUTO_SEED: ${TRL_AUTO_SEED:-true}
+      TRL_DEMO_MAX_RUNS: ${TRL_DEMO_MAX_RUNS:-60}
     security_opt:
       - no-new-privileges:true
     mem_limit: 1024m

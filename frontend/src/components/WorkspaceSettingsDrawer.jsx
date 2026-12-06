@@ -33,6 +33,7 @@ export default function WorkspaceSettingsDrawer({
   formatFileSize,
   runCount,
   onClearAllExecutions,
+  demoMode = false,
 }) {
   const dialogRef = useRef(null);
   const tabRefs = useRef({});
@@ -129,6 +130,20 @@ export default function WorkspaceSettingsDrawer({
       </div>
 
       <div className="settings-drawer__body scroll-surface">
+        {demoMode && (
+          <p
+            className="settings-drawer__hint"
+            role="status"
+            style={{
+              padding: '8px 12px',
+              borderRadius: '8px',
+              background: 'rgba(245, 158, 11, 0.1)',
+              border: '1px solid rgba(245, 158, 11, 0.3)',
+            }}
+          >
+            Public demo mode is active: destructive delete and global hide actions are disabled.
+          </p>
+        )}
         {currentTab === 'portfolio' && (
           <div role="tabpanel" aria-labelledby="settings-tab-portfolio">
             <p className="settings-drawer__hint">
@@ -152,6 +167,7 @@ export default function WorkspaceSettingsDrawer({
                         <button
                           type="button"
                           className="btn-outline"
+                          disabled={demoMode}
                           onClick={() => onUnexcludeStrategy(s.display_name)}
                         >
                           Show in matrix
@@ -161,6 +177,7 @@ export default function WorkspaceSettingsDrawer({
                         <button
                           type="button"
                           className="btn-outline"
+                          disabled={demoMode}
                           onClick={() => onExcludeStrategy(s.display_name)}
                         >
                           Hide from matrix
@@ -170,6 +187,7 @@ export default function WorkspaceSettingsDrawer({
                       <button
                         type="button"
                         className="btn-outline btn-outline--danger"
+                        disabled={demoMode}
                         onClick={() => onHardDeleteStrategyRuns(s.display_name)}
                       >
                         Delete all runs
@@ -233,7 +251,7 @@ export default function WorkspaceSettingsDrawer({
                     <button
                       type="button"
                       className="btn-outline btn-outline--danger"
-                      disabled={isClearingCache}
+                      disabled={isClearingCache || demoMode}
                       onClick={() => onClearCache(null, cache.name)}
                     >
                       Delete
@@ -246,7 +264,7 @@ export default function WorkspaceSettingsDrawer({
             <button
               type="button"
               className="btn-outline btn-outline--danger settings-drawer__footer-btn"
-              disabled={isClearingCache || cacheOptions.length === 0}
+              disabled={isClearingCache || demoMode || cacheOptions.length === 0}
               onClick={() => onClearCache('*')}
             >
               {isClearingCache ? 'Clearing…' : 'Clear all caches'}
@@ -267,6 +285,7 @@ export default function WorkspaceSettingsDrawer({
             <button
               type="button"
               className="btn-outline btn-outline--danger settings-drawer__footer-btn"
+              disabled={demoMode}
               onClick={onClearAllExecutions}
             >
               Clear all run history

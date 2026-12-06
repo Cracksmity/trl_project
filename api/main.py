@@ -8,6 +8,7 @@ import json
 import logging
 import datetime
 import math
+from contextlib import asynccontextmanager
 from pathlib import Path
 from io import BytesIO, StringIO
 from typing import Any, Dict, List, Optional, Tuple
@@ -159,6 +160,21 @@ from core.ai_strategy_prompt import (
     build_chat_messages,
     resolve_mode,
 )
+from core.demo_mode import (
+    allow_custom_strategy_code,
+    get_demo_status_payload,
+    get_max_ga_population,
+    get_max_grid_combinations,
+    get_max_opt_iterations,
+    get_max_stored_demo_runs,
+    get_max_upload_bytes,
+    is_auto_seed_enabled,
+    is_demo_mode,
+    is_verified_ai_strategy,
+    register_verified_ai_strategy,
+    resolve_builtin_strategy_class,
+)
+from core.demo_seed import prune_excess_demo_executions, seed_demo_workspace
 from core.comparison_payload import build_comparison_payload
 from core.dataset_preview import build_dataset_preview_payload, normalize_raw_csv_before_datahandler
 from core.data_handler import DataHandler
@@ -684,6 +700,73 @@ def _restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
     return __import__(name, globals, locals, fromlist, level)
 
 
+_BLOCKED_ATTRIBUTES = frozenset(
+    {
+        # Pandas / NumPy filesystem, serialization, network, and dynamic eval sinks
+        "read_csv",
+        "read_table",
+        "read_fwf",
+        "read_parquet",
+        "read_pickle",
+        "read_json",
+        "read_html",
+        "read_xml",
+        "read_sql",
+        "read_sql_query",
+        "read_sql_table",
+        "read_excel",
+        "read_feather",
+        "read_hdf",
+        "read_orc",
+        "read_sas",
+        "read_spss",
+        "read_stata",
+        "read_gbq",
+        "read_clipboard",
+        "to_csv",
+        "to_parquet",
+        "to_pickle",
+        "to_json",
+        "to_html",
+        "to_xml",
+        "to_sql",
+        "to_excel",
+        "to_feather",
+        "to_hdf",
+        "to_orc",
+        "to_stata",
+        "to_clipboard",
+        "to_file",
+        "tofile",
+        "eval",
+        "query",
+        "ctypeslib",
+        "load",
+        "save",
+        "savez",
+        "savez_compressed",
+        "loadtxt",
+        "savetxt",
+        "genfromtxt",
+        "fromfile",
+        "memmap",
+        "testing",
+        "compat",
+        "io",
+        "os",
+        "sys",
+        "subprocess",
+        "socket",
+        "builtins",
+        "importlib",
+        "pathlib",
+        "shutil",
+        "ctypes",
+        "pickle",
+    }
+)
+
+
 def _validate_strategy_code(code: str):
     """AST-based validation of user-submitted strategy code for dangerous operations."""
     try:
@@ -705,6 +788,10 @@ def _validate_strategy_code(code: str):
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("__") and node.attr != "__init__":
                 raise ValueError(f"Security Error: Access to dunder attribute '{node.attr}' is not allowed.")
+            if node.attr in _BLOCKED_ATTRIBUTES:
+                raise ValueError(
+                    f"Security Error: Attribute '{node.attr}' is not allowed in strategy code."
+                )
         elif isinstance(node, ast.Name):
             if node.id in _BLOCKED_NAMES:
                 raise ValueError(f"Security Error: Identifier '{node.id}' is not allowed in strategy code.")
@@ -751,7 +838,48 @@ def _generate_ai_strategy_with_repair(
     )
 
 
-app = FastAPI(title="Trading Research Lab API")
+def _require_not_demo(action_detail: str) -> None:
+    if is_demo_mode():
+        raise HTTPException(
+            status_code=403,
+            detail=f"{action_detail} is disabled in public demo mode.",
+        )
+
+
+def _read_upload_bytes_sync(upload: UploadFile, max_bytes: int) -> bytes:
+    upload.file.seek(0)
+    data = upload.file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        max_mb = max(1, max_bytes // (1024 * 1024))
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file '{upload.filename}' exceeds the maximum allowed size ({max_mb} MB).",
+        )
+    return data
+
+
+async def _read_upload_bytes_async(upload: UploadFile, max_bytes: int) -> bytes:
+    data = await upload.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        max_mb = max(1, max_bytes // (1024 * 1024))
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file '{upload.filename}' exceeds the maximum allowed size ({max_mb} MB).",
+        )
+    return data
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    if is_auto_seed_enabled():
+        try:
+            seed_demo_workspace(db_engine, persist_series_fn=_persist_exec_series)
+        except Exception as exc:
+            logger.exception("Auto-seed on startup failed: %s", exc)
+    yield
+
+
+app = FastAPI(title="Trading Research Lab API", lifespan=_app_lifespan)
 
 # Allow CORS for local Vite frontend (configurable via TRL_CORS_ORIGINS env var)
 _default_cors = [
@@ -801,7 +929,7 @@ async def add_security_headers(request: Request, call_next):
 
 @app.get("/api/status")
 def status():
-    return {"status": "TRL Engine is Online"}
+    return {"status": "TRL Engine is Online", **get_demo_status_payload()}
 
 
 @app.get("/api/strategy-templates")
@@ -864,6 +992,7 @@ def generate_ai_strategy(req: GenerateAiStrategyRequest):
         )
 
     if outcome["success"]:
+        register_verified_ai_strategy(outcome["code"])
         payload: Dict[str, Any] = {
             "success": True,
             "code": outcome["code"],
@@ -920,6 +1049,7 @@ def delete_caches(
     include_temp: bool = Query(False),
 ):
     """Clear market-data cache (and optionally partitions/temp) for target or all tickers."""
+    _require_not_demo("Cache deletion")
     result = clear_cache(target, include_partitions=include_partitions, include_temp=include_temp)
     payload = lifecycle_result_to_dict(result)
     logger.info(
@@ -940,6 +1070,7 @@ def delete_cache_by_name(
     include_partitions: bool = Query(False),
     include_temp: bool = Query(False),
 ):
+    _require_not_demo("Cache deletion")
     try:
         base = validate_cache_basename(cache_name)
         ticker = base[: -len("_latest.parquet")]
@@ -956,7 +1087,7 @@ def delete_cache_by_name(
 
 
 @app.post("/api/dataset-preview")
-async def dataset_preview(
+def dataset_preview(
     ticker: str = Form(""),
     cache_file: str = Form(""),
     file: UploadFile = File(None),
@@ -970,8 +1101,8 @@ async def dataset_preview(
         filepath: Optional[str] = None
 
         if file is not None and file.filename:
-            file.file.seek(0)
-            raw_df = pd.read_csv(file.file)
+            raw_bytes = _read_upload_bytes_sync(file, get_max_upload_bytes())
+            raw_df = pd.read_csv(BytesIO(raw_bytes))
             original_name = os.path.basename(file.filename)
             payload = build_dataset_preview_payload(
                 raw_csv_df=raw_df,
@@ -1003,6 +1134,8 @@ async def dataset_preview(
 
         payload = build_dataset_preview_payload(filepath=filepath)
         return JSONResponse(content=_sanitize_for_json(payload))
+    except HTTPException:
+        raise
     except ValueError as e:
         msg = _format_data_timestamp_error(e)
         return JSONResponse(
@@ -1020,7 +1153,7 @@ async def dataset_preview(
 
 
 @app.post("/api/backtest")
-async def run_backtest(
+def run_backtest(
     strategy_code: str = Form(""),
     train_ratio: float = Form(0.75),
     mode: str = Form("SIMPLE"),
@@ -1066,14 +1199,13 @@ async def run_backtest(
 
         ticker_arg = (ticker or "").strip()
         if file is not None and file.filename:
-            file.file.seek(0)
-            raw_df = pd.read_csv(file.file)
+            raw_bytes = _read_upload_bytes_sync(file, get_max_upload_bytes())
+            raw_df = pd.read_csv(BytesIO(raw_bytes))
             # Handle headerless 12-column Binance exports uploaded directly in Backtest Hub
             if len(raw_df.columns) == 12 and all(
                 str(c).replace(".", "", 1).replace("-", "", 1).isdigit() for c in raw_df.columns[:5]
             ):
-                file.file.seek(0)
-                raw_df = pd.read_csv(file.file, header=None)
+                raw_df = pd.read_csv(BytesIO(raw_bytes), header=None)
             raw_df = normalize_raw_csv_before_datahandler(raw_df)
             original_name = os.path.basename(file.filename)
             filepath = os.path.join("data", original_name)
@@ -1171,24 +1303,33 @@ async def run_backtest(
         if not is_simple_mode and not is_optimize_mode:
             raise ValueError(f"Unsupported execution mode: {mode}")
 
-        # 2. Compile user Strategy (with AST validation + restricted builtins)
+        # 2. Resolve Strategy (trusted built-in direct instantiation or sandboxed exec)
         if not strategy_code:
             raise ValueError("No strategy code provided.")
 
-        _validate_strategy_code(strategy_code)
+        StrategyClass = resolve_builtin_strategy_class(strategy_code)
+        if StrategyClass is None:
+            if not allow_custom_strategy_code() and not is_verified_ai_strategy(strategy_code):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Arbitrary custom Python execution is disabled in public demo mode. "
+                        "Select one of the built-in templates or generate a verified AI strategy in Strategy Lab."
+                    ),
+                )
+            _validate_strategy_code(strategy_code)
 
-        exec_locals = {}
-        exec_globals = _build_strategy_exec_globals()
+            exec_locals = {}
+            exec_globals = _build_strategy_exec_globals()
 
-        exec(strategy_code, exec_globals, exec_locals)
-        StrategyClass = None
-        for name, obj in exec_locals.items():
-            if isinstance(obj, type) and issubclass(obj, Strategy) and obj is not Strategy:
-                StrategyClass = obj
-                break
+            exec(strategy_code, exec_globals, exec_locals)
+            for name, obj in exec_locals.items():
+                if isinstance(obj, type) and issubclass(obj, Strategy) and obj is not Strategy:
+                    StrategyClass = obj
+                    break
 
-        if not StrategyClass:
-            raise ValueError("Invalid Code: No Strategy class found inheriting from core Strategy.")
+            if not StrategyClass:
+                raise ValueError("Invalid Code: No Strategy class found inheriting from core Strategy.")
 
         strategy_instance = StrategyClass()
         # Only override __init__ defaults when explicitly passed by the caller
@@ -1219,15 +1360,36 @@ async def run_backtest(
         best_params_found = None
         eval_start_idx = 0
         if is_optimize_mode:
+            max_iters = get_max_opt_iterations()
+            max_pop = get_max_ga_population()
+            max_grid = get_max_grid_combinations()
+            bounded_iters = max(1, min(int(opt_iterations), max_iters))
+            bounded_ga_pop = max(4, min(int(ga_population_size), max_pop))
+
             train_data, test_data = dh.walk_forward_split(train_ratio)
             if optimization_algo == "GRID":
-                opt = GridSearchOptimizer(engine, objective_metric=objective_metric, iterations=opt_iterations, early_stopping_rounds=early_stopping_rounds)
+                opt = GridSearchOptimizer(
+                    engine,
+                    objective_metric=objective_metric,
+                    iterations=min(bounded_iters, max_grid),
+                    early_stopping_rounds=early_stopping_rounds,
+                )
             elif optimization_algo == "GA":
-                opt = GeneticAlgorithmOptimizer(engine, objective_metric=objective_metric, iterations=opt_iterations, early_stopping_rounds=early_stopping_rounds)
-                opt.population_size = ga_population_size
+                opt = GeneticAlgorithmOptimizer(
+                    engine,
+                    objective_metric=objective_metric,
+                    iterations=bounded_iters,
+                    early_stopping_rounds=early_stopping_rounds,
+                )
+                opt.population_size = bounded_ga_pop
                 opt.mutation_rate = ga_mutation_rate
             else:
-                opt = RandomSearchOptimizer(engine, objective_metric=objective_metric, iterations=opt_iterations, early_stopping_rounds=early_stopping_rounds)
+                opt = RandomSearchOptimizer(
+                    engine,
+                    objective_metric=objective_metric,
+                    iterations=bounded_iters,
+                    early_stopping_rounds=early_stopping_rounds,
+                )
 
             ss = max(int(opt_short_step), 1)
             ls = max(int(opt_long_step), 1)
@@ -1248,6 +1410,15 @@ async def run_backtest(
                     "short_window": range(max(int(opt_short_min), 2), max(int(opt_short_max), 3), ss),
                     "long_window": range(max(int(opt_long_min), 5), max(int(opt_long_max), 6), ls),
                 }
+            if optimization_algo == "GRID":
+                total_grid = 1
+                for vals in space.values():
+                    total_grid *= max(len(list(vals)), 1)
+                if total_grid > max_grid:
+                    raise ValueError(
+                        f"Grid search space has {total_grid} combinations, exceeding the maximum allowed ({max_grid}). "
+                        "Increase step sizes or switch to Random Search / Genetic Algorithm."
+                    )
             opt.set_search_space(space)
             best_params, best_score = opt.optimize(train_data)
             best_params_found = best_params
@@ -1331,7 +1502,7 @@ async def run_backtest(
         # Save results to DB (FR-1.3)
         with Session(db_engine) as session:
             bt = Backtest(
-                run_date=datetime.datetime.utcnow(),
+                run_date=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
                 strategy_name=StrategyClass.__name__,
                 ticker=resolved_ticker,
                 initial_capital=initial_capital,
@@ -1367,6 +1538,8 @@ async def run_backtest(
                 
             session.commit()
             bt_id = bt.id
+            if is_demo_mode():
+                prune_excess_demo_executions(session, get_max_stored_demo_runs())
         
         eq_api = _downsample_equity_curve(engine.equity_curve, engine.trade_log)
         trades_api = _trim_trade_log_for_api(engine.trade_log)
@@ -1383,6 +1556,8 @@ async def run_backtest(
         })
         return JSONResponse(content=response_data)
         
+    except HTTPException:
+        raise
     except ValueError as e:
         # Validation / user errors → 400-level via response body
         logger.warning(f"Backtest validation error: {e}")
@@ -1554,6 +1729,7 @@ def get_portfolio_strategies():
 
 @app.post("/api/strategies/exclude")
 def post_exclude_strategy(req: ExcludeStrategyRequest):
+    _require_not_demo("Modifying global analytics exclusions")
     try:
         exclude_strategy(req.display_name)
     except ValueError as e:
@@ -1564,6 +1740,7 @@ def post_exclude_strategy(req: ExcludeStrategyRequest):
 
 @app.delete("/api/strategies/exclude/{display_name}")
 def delete_exclude_strategy(display_name: str):
+    _require_not_demo("Modifying global analytics exclusions")
     unexclude_strategy(display_name)
     logger.info("unexcluded strategy from analytics: %s", display_name)
     return JSONResponse(content={"success": True, "display_name": display_name})
@@ -1571,6 +1748,7 @@ def delete_exclude_strategy(display_name: str):
 
 @app.delete("/api/strategies/{display_name}/runs")
 def delete_strategy_runs(display_name: str, confirm: bool = Query(False)):
+    _require_not_demo("Deleting strategy runs")
     with Session(db_engine) as session:
         result = delete_executions_by_strategy(session, display_name, confirmed=confirm)
     payload = lifecycle_result_to_dict(result)
@@ -1615,6 +1793,14 @@ async def run_ingestion(
     fail_on_irregular_intervals: bool = Form(False),
     files: List[UploadFile] = File(default=[]),
 ):
+    if is_demo_mode():
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Persistent warehouse ingestion is disabled in public demo mode. "
+                "Use the 4 preloaded market datasets or upload a CSV directly in Backtest Hub."
+            ),
+        )
     temp_paths: List[str] = []
     try:
         jump = max_close_jump_pct if max_close_jump_pct > 0 else None
@@ -1634,10 +1820,11 @@ async def run_ingestion(
                     content={"status": "ERROR", "message": "At least one CSV file is required."},
                 )
             os.makedirs("data/db/temp", exist_ok=True)
+            max_bytes = get_max_upload_bytes()
             for upload in uploads:
                 safe_name = os.path.basename(upload.filename)
                 temp_path = os.path.join("data/db/temp", f"{uuid.uuid4().hex}_{safe_name}")
-                content = await upload.read()
+                content = await _read_upload_bytes_async(upload, max_bytes)
                 with open(temp_path, "wb") as f:
                     f.write(content)
                 temp_paths.append(temp_path)
@@ -1659,6 +1846,8 @@ async def run_ingestion(
             files_merged=files_merged,
         )
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Ingestion pipeline failed: %s", e)
         return JSONResponse(content={"status": "ERROR", "message": str(e)})
@@ -1775,6 +1964,7 @@ def get_executions(
 
 @app.delete("/api/executions/{execution_id}")
 def delete_execution_route(execution_id: int):
+    _require_not_demo("Deleting backtest executions")
     with Session(db_engine) as session:
         result = delete_execution(session, execution_id)
     payload = lifecycle_result_to_dict(result)
@@ -1789,6 +1979,7 @@ def delete_executions_bulk(
     confirm: bool = Query(False),
     strategy_name: Optional[str] = Query(None),
 ):
+    _require_not_demo("Bulk deletion of backtest executions")
     with Session(db_engine) as session:
         if strategy_name and strategy_name.strip():
             result = delete_executions_by_strategy(

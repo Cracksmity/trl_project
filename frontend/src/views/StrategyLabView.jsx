@@ -22,6 +22,7 @@ export default function StrategyLabView({
   onDismissAiMeta,
   selectedTemplatePortfolioEntry,
   isAiGeneratingStrategy,
+  demoMode = false,
   onOpenSaveModal,
   onDeleteCustomStrategy,
   onOpenAiModal,
@@ -110,6 +111,12 @@ export default function StrategyLabView({
           </p>
         )}
 
+        {demoMode && (
+          <p className="field-hint mt-sm">
+            Public demo mode: the code editor is read-only for server safety. Pick any built-in template or click <strong>Generate AI Strategy</strong> to run backtests and hyper-optimization.
+          </p>
+        )}
+
         {aiGeneratedMeta && (
           <div
             role="status"
@@ -175,7 +182,7 @@ export default function StrategyLabView({
           value={strategyCode}
           onChange={(val) => setStrategyCode(val ?? '')}
           options={{
-            readOnly: isAiGeneratingStrategy,
+            readOnly: isAiGeneratingStrategy || demoMode,
             minimap: { enabled: false },
             fontSize: 14,
             fontFamily: "'JetBrains Mono', 'Menlo', monospace",

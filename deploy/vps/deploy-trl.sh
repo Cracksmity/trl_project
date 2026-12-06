@@ -21,7 +21,7 @@ for i in $(seq 1 30); do
   if docker exec proxy-nginx wget -qO- http://trl-web:80/healthz >/dev/null 2>&1 \
      && docker exec proxy-nginx wget -qO- http://trl-web:80/api/status >/dev/null 2>&1; then
     echo "✓ trl-web y trl-api responden correctamente"
-    docker image prune -f --filter label=dev.cracksmity.trl=1 >/dev/null
+    docker image prune -af --filter label=dev.cracksmity.trl=1 >/dev/null
     exit 0
   fi
   sleep 2

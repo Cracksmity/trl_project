@@ -74,6 +74,8 @@ jobs:
           USER_NAME: ${{ secrets.DEPLOY_USER }}
         run: |
           install -m 700 -d ~/.ssh
+          USER_NAME="$(printf '%s' "$USER_NAME" | tr -d '[:space:]')"
+          HOST="$(printf '%s' "$HOST" | tr -d '[:space:]')"
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           # La llave está restringida en el VPS a ejecutar ~/bin/deploy-trl.sh.

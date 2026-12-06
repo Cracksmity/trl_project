@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Despliegue de Trading Research Lab (trl.cracksmity.dev) en el VPS techhub.
+# Despliegue de Trading Research Lab (trl.cracksmity.dev) en el VPS.
 # Pensado para copiarse a ~/bin/deploy-trl.sh e invocarse desde GitHub Actions
 # vía SSH forced command (ver ~/.ssh/authorized_keys), sin argumentos.
 set -euo pipefail

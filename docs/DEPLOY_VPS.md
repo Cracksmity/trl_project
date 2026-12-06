@@ -1,6 +1,6 @@
 # Despliegue en VPS (`trl.cracksmity.dev`) y CI/CD
 
-Guía para publicar **Trading Research Lab** como subdominio `https://trl.cracksmity.dev` en el VPS `techhub`, reutilizando el proxy compartido (`~/proxy`, red `deploy_espejo-net`) y el certificado wildcard de Cloudflare Origin CA (`/etc/ssl/cloudflare/cracksmity.pem`).
+Guía para publicar **Trading Research Lab** como subdominio `https://trl.cracksmity.dev` en tu VPS, reutilizando el proxy compartido (`~/proxy`, red `deploy_espejo-net`) y el certificado wildcard de Cloudflare Origin CA (`/etc/ssl/cloudflare/cracksmity.pem`).
 
 ---
 
@@ -27,12 +27,12 @@ Internet → Cloudflare (Full Strict) → proxy-nginx (80/443, ~/proxy/conf.d/80
 ### 1. DNS en Cloudflare
 Crea un registro **A** en la zona `cracksmity.dev`:
 - **Name:** `trl`
-- **IPv4 address:** `155.117.47.250`
+- **IPv4 address:** `<VPS_IP>`
 - **Proxy status:** Proxied (nube naranja, SSL/TLS en modo **Full (strict)**).
 
 ### 2. Clonar el proyecto y crear `.env` en el VPS
 ```bash
-ssh techhub
+ssh <tu-alias-ssh>
 cd ~
 git clone https://github.com/Cracksmity/trl_project.git
 cd ~/trl_project
@@ -86,18 +86,19 @@ ssh-keygen -t ed25519 -C "github-actions-trl" -f ~/.ssh/trl_deploy_ed25519 -N ""
 
 Agrega la clave pública (`trl_deploy_ed25519.pub`) en `~/.ssh/authorized_keys` del VPS **restringida con forced command**:
 ```text
-command="/home/administrator/bin/deploy-trl.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... github-actions-trl
+command="/home/<VPS_USER>/bin/deploy-trl.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... github-actions-trl
 ```
 
-En GitHub → **Settings → Environments → `production`** (o **Repository secrets**), añade los 3 secretos:
+En GitHub → **Settings → Environments → `production`** (recomendado restringir **Deployment branches** solo a `main`), añade los 4 secretos:
 
 | Secret | Valor |
 | :--- | :--- |
-| `DEPLOY_HOST` | `155.117.47.250` |
+| `DEPLOY_HOST` | `<VPS_IP>` |
+| `DEPLOY_USER` | `<VPS_USER>` |
 | `DEPLOY_SSH_KEY` | Contenido completo de la llave privada `trl_deploy_ed25519` |
-| `DEPLOY_KNOWN_HOSTS` | Salida de `ssh-keyscan -t ed25519 155.117.47.250` |
+| `DEPLOY_KNOWN_HOSTS` | Salida de `ssh-keyscan -t ed25519 <VPS_IP>` |
 
-> **Nota:** Mientras esos 3 secretos no estén definidos, `Deploy` omitirá el paso de SSH en pushes a `main` con un aviso en vez de fallar el workflow.
+> **Nota:** Mientras esos 4 secretos no estén definidos, `Deploy` omitirá el paso de SSH en pushes a `main` con un aviso en vez de fallar el workflow.
 
 ---
 

@@ -1,4 +1,4 @@
-# VPS override para techhub:
+# VPS override:
 # - Conecta trl-web al proxy compartido (~/proxy, conf.d/80-trl.conf) por deploy_espejo-net.
 # - Elimina puertos publicados en el host y aplica límites de CPU/RAM/PIDs para proteger
 #   cracksmity-site y los demás servicios del VPS.
